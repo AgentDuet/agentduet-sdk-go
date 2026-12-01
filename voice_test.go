@@ -1,0 +1,257 @@
+package agentduet
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func (f *fixture) testCall(t *testing.T, origin CallOrigin, config CallAudioConfig) *Call {
+	t.Helper()
+	c, err := newCall(callBlob{"id", origin, Telco("remote"), "ba", "caller", "callee", wsURL(f.server.URL) + "/voice", "voice-token", config, ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.terminate(Object{"reason": "test_cleanup"}) })
+	return c
+}
+func (p *peer) command(t *testing.T, name string) Object {
+	t.Helper()
+	d := object(p.read(t, "command")["data"])
+	if d["command"] != name || len(str(d, "command_id")) != 36 {
+		t.Fatalf("expected %s: %v", name, d)
+	}
+	return d
+}
+func (p *peer) commandResponse(t *testing.T, d Object, code string) {
+	t.Helper()
+	p.send(t, Object{"type": "command_response", "data": Object{"command_id": d["command_id"], "success": code == "", "error_code": code}})
+}
+func (p *peer) flow(t *testing.T, track, drained, window int) {
+	p.send(t, Object{"type": "flow", "data": Object{"track_id": track, "drained_ms": drained, "window_ms": window}})
+}
+func (p *peer) audio(t *testing.T, seq uint16, ms uint32, data []byte) {
+	t.Helper()
+	pkt := receive(t, p.frames)
+	b := pkt.data
+	if pkt.op != websocket.BinaryMessage || len(b) < 8 || b[0] != 0 || b[1] != 0 || binary.BigEndian.Uint16(b[2:]) != seq || binary.BigEndian.Uint32(b[4:]) != ms || !bytes.Equal(b[8:], data) {
+		t.Fatalf("incorrect audio packet (%d bytes)", len(b))
+	}
+}
+func TestVoiceCreditsInterruptAndTermination(t *testing.T) {
+	f := newFixture(t, nil, SessionManagerConfig{})
+	c := f.testCall(t, Participant, CallAudioConfig{BufferSize: 4096, InboundQueueMaxsize: 2})
+	hung := make(chan Object, 2)
+	c.OnHangup(func(d Object) { hung <- d })
+	if _, err := c.Dial(f.ctx, 10); !errors.Is(err, ErrCallState) {
+		t.Fatal("dialed notified call", err)
+	}
+	answer := async(func() (CommandResult, error) { return c.Answer(f.ctx) })
+	p := receive(t, f.voices)
+	if p.header.Get("Authorization") != "Bearer voice-token" || p.header.Get("x-sdk-version") != Version || p.header.Get("x-api-key") != "" {
+		t.Fatal(p.header)
+	}
+	d := p.command(t, "call.answer")
+	if _, ok := d["data"]; ok {
+		t.Fatal(d)
+	}
+	p.commandResponse(t, d, "")
+	success(t, answer)
+	if _, err := c.ToJSON(); !errors.Is(err, ErrCallState) {
+		t.Fatal(err)
+	}
+	pcm := bytes.Repeat([]byte{42, 1}, 1000)
+	if err := c.SendAudio(f.ctx, pcm); err != nil {
+		t.Fatal(err)
+	}
+	p.flow(t, 1, 0, 100)
+	p.send(t, Object{"type": "config", "data": Object{"frame_ms": 20, "future": true}})
+	noFrame(t, p)
+	p.flow(t, 0, 0, 30)
+	p.audio(t, 0, 0, pcm[:640])
+	p.audio(t, 1, 20, pcm[640:960])
+	noFrame(t, p)
+	p.flow(t, 0, 20, 30)
+	p.audio(t, 2, 30, pcm[960:1600])
+	if c.GetSendAudioBufferSize() != 400 {
+		t.Fatal("buffer accounting")
+	}
+	cut := async(func() (CommandResult, error) { return c.ClearSendAudioBuffer(f.ctx) })
+	d = p.command(t, "agent.interrupt")
+	if c.GetSendAudioBufferSize() != 0 {
+		t.Fatal("interrupt left buffered PCM")
+	}
+	p.commandResponse(t, d, "")
+	success(t, cut)
+	// A malformed extension and a silence marker must both be discarded. The next
+	// valid frame has an unknown TLV and still delivers the PCM on the callee track.
+	for _, b := range [][]byte{{1, 0x80, 0, 0, 0, 0, 0, 0, 2, 12, 10, 4, 5}, {1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20}, {1, 0x80, 0, 3, 0, 0, 0, 0, 3, 99, 1, 8, 9, 10}} {
+		if err := p.conn.WriteMessage(websocket.BinaryMessage, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := receive(t, c.Callee().AudioStream()); !bytes.Equal(got, []byte{9, 10}) {
+		t.Fatal(got)
+	}
+	conference := async(func() (CommandResult, error) { return c.Connect(f.ctx, 7) })
+	d = p.command(t, "call.connect")
+	if integer(d["timeout_ms"]) != 7000 || integer(object(d["data"])["ringTimeSeconds"]) != 7 {
+		t.Fatal(d)
+	}
+	p.commandResponse(t, d, "CALL_UNANSWERED")
+	if r := receive(t, conference); r.v.Success || !errors.Is(r.err, ErrCallCommand) || c.State() != Live {
+		t.Fatal(r, c.State())
+	}
+	pending := async(func() (CommandResult, error) { return c.Whisper(f.ctx) })
+	p.command(t, "agent.whisper")
+	p.conn.Close()
+	if !errors.Is(receive(t, pending).err, ErrCallClosed) {
+		t.Fatal("pending voice command survived hangup")
+	}
+	if receive(t, hung)["reason"] != "transport_closed" || c.State() != Terminated {
+		t.Fatal("missing terminal event")
+	}
+	if r, err := c.Close(f.ctx); err != nil || !r.Success {
+		t.Fatal(r, err)
+	}
+	if _, err := c.Spy(f.ctx); !errors.Is(err, ErrCallClosed) {
+		t.Fatal(err)
+	}
+}
+func TestDialAndHandoff(t *testing.T) {
+	f := newFixture(t, nil, SessionManagerConfig{})
+	for _, code := range []string{"", "TIMEOUT", "CALL_UNANSWERED", "FUTURE"} {
+		c := f.testCall(t, Agent, CallAudioConfig{})
+		blob, err := c.ToJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed Object
+		if err = json.Unmarshal(blob, &parsed); err != nil || parsed["origin"] != "AGENT" || parsed["session_token"] != "voice-token" || parsed["conversation"] != nil {
+			t.Fatal("bad handoff")
+		}
+		call := async(func() (CommandResult, error) { return c.Dial(f.ctx, 6) })
+		p := receive(t, f.voices)
+		cmd := p.command(t, "call.dial")
+		if c.State() != Ringing || integer(cmd["timeout_ms"]) != 6000 {
+			t.Fatal(c.State(), cmd)
+		}
+		if _, err = c.Dial(f.ctx); !errors.Is(err, ErrCallState) {
+			t.Fatal("second dial", err)
+		}
+		p.commandResponse(t, cmd, code)
+		res := receive(t, call)
+		if code != "" {
+			if res.err == nil || res.v.ErrorCode != code || c.State() != Terminated {
+				t.Fatal(res, c.State())
+			}
+			continue
+		}
+		if c.State() != Live || !res.v.Success {
+			t.Fatal(res, c.State())
+		}
+		closeCall := async(func() (CommandResult, error) { return c.Disconnect(f.ctx) })
+		cmd = p.command(t, "call.disconnect")
+		p.commandResponse(t, cmd, "")
+		p.send(t, Object{"type": "call_event", "data": Object{"event": "call.terminated"}})
+		success(t, closeCall)
+		if c.State() != Terminated {
+			t.Fatal(c.State())
+		}
+	}
+}
+
+type fakeModel struct {
+	session *fakeSession
+	opens   atomic.Int32
+}
+type fakeSession struct {
+	events chan ModelEvent
+	pcm    chan []byte
+	tools  chan any
+	closed atomic.Int32
+}
+
+func (m *fakeModel) Open(context.Context) (ModelSession, error) {
+	m.opens.Add(1)
+	return m.session, nil
+}
+func (m *fakeSession) Close() error                                { m.closed.Add(1); return nil }
+func (m *fakeSession) Events() <-chan ModelEvent                   { return m.events }
+func (m *fakeSession) PushAudio(_ context.Context, b []byte) error { m.pcm <- b; return nil }
+func (m *fakeSession) SendToolResult(_ context.Context, _ string, v any) error {
+	m.tools <- v
+	return nil
+}
+func TestVoiceAgentServeAndPlaceCall(t *testing.T) {
+	f := newFixture(t, nil, SessionManagerConfig{})
+	model := &fakeModel{session: &fakeSession{events: make(chan ModelEvent, 5), pcm: make(chan []byte, 1), tools: make(chan any, 1)}}
+	a, err := NewVoiceAgent(f.sm.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(f.ctx)
+	defer stop()
+	serve := make(chan error, 1)
+	go func() { serve <- a.Serve(ctx, model) }()
+	link := receive(t, f.links)
+	setup := link.read(t, "trigger_conditions.setup")
+	if object(setup["data"])["inboundCall"] != "ALL" {
+		t.Fatal(setup)
+	}
+	link.reply(t, setup, nil, "")
+	link.send(t, Object{"type": "call.notify", "txnUuid": "external", "subscriber": "ba", "participant": "user", "channel": "TELCO"})
+	link.reply(t, link.read(t, "session.open"), nil, "")
+	link.reply(t, link.read(t, "session.claim"), Object{"url": wsURL(f.server.URL) + "/voice", "token": "jwt"}, "")
+	p := receive(t, f.voices)
+	d := p.command(t, "call.answer")
+	if model.opens.Load() != 1 {
+		t.Fatal("inbound model must open before answer")
+	}
+	p.commandResponse(t, d, "")
+	model.session.events <- ToolCall{ID: "tool", Name: "missing"}
+	if receive(t, model.session.tools).(Object)["error"] == nil {
+		t.Fatal("missing tool response")
+	}
+	if err = p.conn.WriteMessage(websocket.BinaryMessage, []byte{0, 0, 0, 0, 0, 0, 0, 0, 6, 9}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(receive(t, model.session.pcm), []byte{6, 9}) {
+		t.Fatal("wrong model input")
+	}
+	p.send(t, Object{"type": "call_event", "data": Object{"event": "call.terminated"}})
+	if err = a.PlaceCall(ctx, Telco("remote"), model, "ba", 1); err != nil {
+		t.Fatal(err)
+	}
+	link.reply(t, link.read(t, "session.open"), nil, "")
+	link.reply(t, link.read(t, "session.create_call"), Object{"callId": "out", "url": wsURL(f.server.URL) + "/voice", "token": "jwt"}, "")
+	p = receive(t, f.voices)
+	d = p.command(t, "call.dial")
+	if model.opens.Load() != 1 {
+		t.Fatal("outbound model opened before answer")
+	}
+	p.commandResponse(t, d, "")
+	model.session.events <- AudioOut{PCM: []byte{1, 2}}
+	p.send(t, Object{"type": "config", "data": Object{"frame_ms": 20}})
+	p.flow(t, 0, 0, 20)
+	p.audio(t, 0, 0, []byte{1, 2})
+	p.conn.Close()
+	until := time.Now().Add(time.Second)
+	for model.session.closed.Load() != 2 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if model.session.closed.Load() != 2 {
+		t.Fatal("sessions not closed")
+	}
+	stop()
+	if err = receive(t, serve); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
