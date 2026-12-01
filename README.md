@@ -11,68 +11,84 @@ export GOPRIVATE="${GOPRIVATE:+${GOPRIVATE},}github.com/AgentDuet/agentduet-gola
 go get github.com/AgentDuet/agentduet-golang-sdk@main
 ```
 
-## Receive and reply to a DDUET message
+## Answer a phone call and echo the caller
 
-The example registers a handler before starting delivery. It uses the incoming conversation for the reply and derives a stable outbound message ID from the incoming ID, so redelivery of the same message uses the same send key.
+Use a phone number configured to route incoming TELCO calls to your connector. Set `AGENTDUET_API_KEY` and `AGENTDUET_CONNECTOR_UUID`, then save this example as `main.go` in the module where you installed the SDK. Run `go run .`, dial the number, and speak. You should hear your own voice played back until you hang up. Press Ctrl+C to stop the program.
 
 ```go
 package main
 
 import (
-    "context"
-    "errors"
-    "fmt"
-    "log"
-    "os"
-    "os/signal"
+	"context"
+	"errors"
+	"log"
+	"os"
+	"os/signal"
 
-    "github.com/AgentDuet/agentduet-golang-sdk"
+	"github.com/AgentDuet/agentduet-golang-sdk"
 )
 
 func main() {
-    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-    defer stop()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
-    sm, err := agentduet.NewSessionManager(agentduet.SessionManagerConfig{
-        APIKey:        os.Getenv("AGENTDUET_API_KEY"),
-        ConnectorUUID: os.Getenv("AGENTDUET_CONNECTOR_UUID"),
-    })
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer sm.Disconnect()
+	sm, err := agentduet.NewSessionManager(agentduet.SessionManagerConfig{
+		APIKey:        os.Getenv("AGENTDUET_API_KEY"),
+		ConnectorUUID: os.Getenv("AGENTDUET_CONNECTOR_UUID"),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer sm.Disconnect()
 
-    sm.OnIncomingMessage(func(ctx context.Context, m agentduet.IncomingMessage) error {
-        d := m.Dduet()
-        if d == nil || d.UserUID == d.BAUID {
-            return nil
-        }
-        id := m.SessionID
-        if id == "" {
-            id = agentduet.NewSessionID()
-        }
-        session, err := sm.OpenSession(ctx, id, m.SubscriberID, m.FromAddress)
-        if err != nil {
-            return err
-        }
-        opts := agentduet.SendMessageOptions{ClientMsgID: m.ID}
-        if m.Conversation != "" {
-            opts.Conversation = &m.Conversation
-        }
-        reply := agentduet.DduetText("Message received.", m.FromAddress.Value, d.SessionUID)
-        result, err := session.SendMessage(ctx, reply, opts)
-        if err != nil {
-            return err
-        }
-        if !result.Success {
-            return fmt.Errorf("reply refused with %s", result.ErrorCode)
-        }
-        return nil
-    })
+	sm.OnIncomingCall(func(ctx context.Context, n agentduet.IncomingCallNotification) error {
+		if n.Network() != agentduet.TELCO {
+			return nil
+		}
+		err := echoCall(ctx, sm, n)
+		if err != nil && ctx.Err() == nil && !errors.Is(err, agentduet.ErrCallClosed) {
+			log.Printf("Echo call failed: %v", err)
+		}
+		return err
+	})
+	if err := sm.RunForever(ctx); err != nil && ctx.Err() == nil {
+		log.Print(err)
+	}
+}
 
-    if err := sm.RunForever(ctx); err != nil && !errors.Is(err, context.Canceled) {
-        log.Print(err)
-    }
+func echoCall(ctx context.Context, sm *agentduet.SessionManager, n agentduet.IncomingCallNotification) error {
+	id := n.SessionID
+	if id == "" {
+		id = agentduet.NewSessionID()
+	}
+	session, err := sm.OpenSession(ctx, id, n.SubscriberID)
+	if err != nil {
+		return err
+	}
+	call, err := session.ProcessCall(ctx, n)
+	if err != nil {
+		return err
+	}
+	defer call.Close(context.Background())
+	if _, err := call.Answer(ctx); err != nil {
+		return err
+	}
+
+	audio := call.Caller().AudioStream()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case pcm, ok := <-audio:
+			if !ok {
+				return nil
+			}
+			// Skip this chunk if playback falls behind.
+			if err := call.SendAudio(ctx, pcm); err != nil && !errors.Is(err, agentduet.ErrBufferFull) {
+				return err
+			}
+		}
+	}
 }
 ```
 
