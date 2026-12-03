@@ -14,7 +14,7 @@ Build agents that meet customers on the phone, WhatsApp, and DDUET. Answer and p
 
 ## Installation
 
-Requires Go 1.25 or newer. In your own Go module, run:
+Requires Go 1.26 or newer. In your own Go module, run:
 
 ```sh
 go get github.com/AgentDuet/agentduet-golang-sdk@latest
@@ -113,9 +113,11 @@ func echoCall(ctx context.Context, sm *agentduet.SessionManager, n agentduet.Inc
 
 - **Messages:** Register `OnIncomingMessage` on the manager. Open a session using `IncomingMessage.SessionID` (or a new ID) and `SubscriberID`, then call `Session.SendMessage` with `SendWAMessage` or `DduetText`/`DduetCompose`. Inspect `SendMessageResult.Success` and `ErrorCode`: a server refusal can return a result without a Go error.
 - **Outbound calls:** Open a session, call `Session.MakeCall` with an address such as `agentduet.Telco("+15551234567")`, then call `Call.Dial`. A successful dial response means the destination answered.
-- **Model integration:** Implement `VoiceModel.Open` and the `ModelSession` methods, then pass the model to `VoiceAgent.Serve` for inbound calls. `VoiceAgent.Dial` handles one outbound call on a dedicated manager; `PlaceCall` schedules one on an active serving manager. The model session emits `AudioOut`, `Interrupted`, `ToolCall`, `TranscriptDelta`, and `Usage` events.
+- **Model integration:** Implement `VoiceModel.Open` and the `ModelSession` methods, then pass the model to `VoiceAgent.Serve` for inbound calls. Like Python's `VoiceAgent.serve`, it ignores subscriber-originated outgoing call announcements. `VoiceAgent.Dial` handles one outbound call on a dedicated manager; `PlaceCall` schedules one on an active serving manager. Use `SessionManager.OnOutgoingCall` for custom handling of subscriber-originated calls. The model session emits `AudioOut`, `Interrupted`, `ToolCall`, `TranscriptDelta`, and `Usage` events.
 - **Routing:** Use `SessionManager.SetupTriggerConditions` to select the calls and messages delivered to the connector. A sent configuration replaces the connector's current routing configuration, so include all desired conditions.
 - **Media and recordings:** Use `Session.UploadMedia` and `DownloadMediaAll` for DDUET attachments. Register `OnCallRecording` to process recordings. By default, a successful handler return acknowledges and deletes the recording; use `RecordingOptions{ManualAck: true}` for manual acknowledgement and call `AckCallRecordings` after durable storage.
+
+Media downloads enforce a shared batch budget of 64 MiB by default, configurable through `DownloadMediaOptions.MaxTotalBytes`. Each attachment with a positive declared size is additionally limited to that size plus 64 KiB, capped at the batch limit. Missing or zero sizes use the batch limit. Limits apply to received bytes, including chunked responses. Size violations return `ErrMediaTooLarge`; failed downloads discard partial data and release its budget. `DownloadMediaAll` reports download failures per item, while a declared total exceeding the budget fails the batch before downloading.
 
 ## Connections, errors, and security
 

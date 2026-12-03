@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"reflect"
 	"strings"
@@ -57,7 +58,7 @@ func TestMintWavesAndUpload(t *testing.T) {
 		DduetMediaAttachment{MediaUID: "c", SessionUID: "one", Size: 2},
 		DduetMediaAttachment{MediaUID: "d", SessionUID: "one", Size: 1},
 	}
-	if _, err := s.DownloadMediaAll(f.ctx, inputs, DownloadMediaOptions{MaxTotalBytes: 9}); err == nil {
+	if _, err := s.DownloadMediaAll(f.ctx, inputs, DownloadMediaOptions{MaxTotalBytes: 9}); !errors.Is(err, ErrMediaTooLarge) {
 		t.Fatal("missing preflight size check")
 	}
 	batch := async(func() ([]DownloadedMedia, error) {
@@ -114,6 +115,142 @@ func TestMintWavesAndUpload(t *testing.T) {
 	part := m.AsPart("", "caption")
 	if m.MediaUID != "uploaded" || part["type"] != "image" || object(part["image"])["caption"] != "caption" {
 		t.Fatal(m, part)
+	}
+}
+
+func TestDownloadMediaSizeLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		declared int64
+		actual   int
+		total    int64
+		tooLarge bool
+	}{
+		{"declared", 1024, 1024, 1 << 20, false},
+		{"allowance boundary", 1024, 1024 + 64<<10, 1 << 20, false},
+		{"allowance exceeded", 1024, 1025 + 64<<10, 1 << 20, true},
+		{"unknown size", 0, 64 << 10, 64 << 10, false},
+		{"unknown exceeds budget", 0, 64<<10 + 1, 64 << 10, true},
+		{"batch boundary", 1, 5, 5, false},
+		{"batch exceeded", 1, 6, 5, true},
+		{"large declared size does not overflow", math.MaxInt64 - 1, 6, math.MaxInt64, false},
+	} {
+		for _, chunked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/chunked=%t", tt.name, chunked), func(t *testing.T) {
+				payload := strings.Repeat("a", tt.actual)
+				f := newFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if chunked {
+						w.(http.Flusher).Flush()
+					} else {
+						w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+					}
+					io.WriteString(w, payload)
+				}), SessionManagerConfig{})
+				p := f.connect(t)
+				s := f.session(t, p)
+				batch := async(func() ([]DownloadedMedia, error) {
+					return s.DownloadMediaAll(f.ctx, []MediaUID{DduetMediaAttachment{MediaUID: "m", SessionUID: "s", Size: tt.declared}}, DownloadMediaOptions{MaxTotalBytes: tt.total})
+				})
+				p.reply(t, p.read(t, "dduet.media.urls"), Object{"media": []Object{{"mediaUid": "m", "token": "jwt", "downloadUrl": f.server.URL + "/media"}}}, "")
+				r := success(t, batch)[0]
+				if tt.tooLarge {
+					if !errors.Is(r.Error, ErrMediaTooLarge) || r.Data != nil {
+						t.Fatalf("expected size error without partial data, got %v (%d bytes)", r.Error, len(r.Data))
+					}
+				} else if r.Error != nil || string(r.Data) != payload {
+					t.Fatalf("download: %v (%d bytes)", r.Error, len(r.Data))
+				}
+			})
+		}
+	}
+}
+
+func TestDownloadMediaOverrunStopsStream(t *testing.T) {
+	closed := make(chan struct{}, 1)
+	f := newFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		io.WriteString(w, strings.Repeat("a", 64<<10+2))
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			closed <- struct{}{}
+		case <-time.After(5 * time.Second):
+		}
+	}), SessionManagerConfig{})
+	p := f.connect(t)
+	s := f.session(t, p)
+	download := async(func() ([]byte, error) {
+		return s.DownloadMedia(f.ctx, DduetMediaAttachment{MediaUID: "m", SessionUID: "s", Size: 1})
+	})
+	p.reply(t, p.read(t, "dduet.media.urls"), Object{"media": []Object{{"mediaUid": "m", "token": "jwt", "downloadUrl": f.server.URL + "/media"}}}, "")
+	if r := receive(t, download); !errors.Is(r.err, ErrMediaTooLarge) || r.v != nil {
+		t.Fatalf("expected immediate size error without partial data: %v", r.err)
+	}
+	receive(t, closed)
+}
+
+func TestDownloadMediaOverrunReleasesBatchBudget(t *testing.T) {
+	const total = 96 << 10
+	f := newFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size := total
+		if r.URL.Path == "/oversized" {
+			size = 64<<10 + 2
+		}
+		io.WriteString(w, strings.Repeat("a", size))
+	}), SessionManagerConfig{})
+	p := f.connect(t)
+	s := f.session(t, p)
+	batch := async(func() ([]DownloadedMedia, error) {
+		return s.DownloadMediaAll(f.ctx, []MediaUID{
+			DduetMediaAttachment{MediaUID: "oversized", SessionUID: "s", Size: 1},
+			DduetMediaAttachment{MediaUID: "valid", SessionUID: "s", Size: total},
+		}, DownloadMediaOptions{MaxTotalBytes: total + 1, Concurrency: 1})
+	})
+	for _, id := range []string{"oversized", "valid"} {
+		p.reply(t, p.read(t, "dduet.media.urls"), Object{"media": []Object{{"mediaUid": id, "token": "jwt", "downloadUrl": f.server.URL + "/" + id}}}, "")
+	}
+	results := success(t, batch)
+	if !errors.Is(results[0].Error, ErrMediaTooLarge) || results[0].Data != nil || results[1].Error != nil || len(results[1].Data) != total {
+		t.Fatalf("budget was not released: first %v, second %v (%d bytes)", results[0].Error, results[1].Error, len(results[1].Data))
+	}
+}
+
+func TestDownloadMediaSharedBatchLimit(t *testing.T) {
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprint(concurrency), func(t *testing.T) {
+			f := newFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, strings.Repeat("a", 16<<10))
+			}), SessionManagerConfig{})
+			p := f.connect(t)
+			s := f.session(t, p)
+			batch := async(func() ([]DownloadedMedia, error) {
+				return s.DownloadMediaAll(f.ctx, []MediaUID{
+					DduetMediaAttachment{MediaUID: "a", SessionUID: "s", Size: 1},
+					DduetMediaAttachment{MediaUID: "b", SessionUID: "s", Size: 1},
+				}, DownloadMediaOptions{MaxTotalBytes: 24 << 10, Concurrency: concurrency})
+			})
+			for i := 0; i < 2; i += concurrency {
+				r := p.read(t, "dduet.media.urls")
+				var entries []Object
+				for _, id := range object(r["data"])["mediaUids"].([]any) {
+					entries = append(entries, Object{"mediaUid": id, "token": "jwt", "downloadUrl": f.server.URL + "/media"})
+				}
+				p.reply(t, r, Object{"media": entries}, "")
+			}
+			total, failures := 0, 0
+			for _, r := range success(t, batch) {
+				total += len(r.Data)
+				if r.Error != nil {
+					failures++
+					if !errors.Is(r.Error, ErrMediaTooLarge) || r.Data != nil {
+						t.Fatal(r.Error)
+					}
+				}
+			}
+			if total > 24<<10 || failures == 0 {
+				t.Fatalf("batch limit not enforced: %d bytes, %d failures", total, failures)
+			}
+		})
 	}
 }
 func recording(id string) Object {

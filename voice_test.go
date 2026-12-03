@@ -264,3 +264,41 @@ func TestVoiceAgentServeAndPlaceCall(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVoiceAgentServeIgnoresOutgoingAnnouncements(t *testing.T) {
+	f := newFixture(t, nil, SessionManagerConfig{})
+	// Keep existing routing, including any outgoing-call notifications, untouched.
+	a, err := NewVoiceAgent(f.sm.config, &VoiceAgentOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	m := &fakeModel{session: &fakeSession{events: make(chan ModelEvent), pcm: make(chan []byte, 1)}}
+	finished := make(chan error, 1)
+	go func() { finished <- a.Serve(ctx, m) }()
+	p := receive(t, f.links)
+	p.send(t, Object{"type": "call.notify", "direction": "outgoing", "txnUuid": "out", "sessionId": "outgoing-session", "channel": "TELCO", "subscriber": "ba", "participant": "peer"})
+	noFrame(t, p)
+	if m.opens.Load() != 0 {
+		t.Fatal("Serve opened a model for an outgoing announcement")
+	}
+	// An incoming call on the same connection must still be claimed and answered.
+	p.send(t, Object{"type": "call.notify", "direction": "incoming", "txnUuid": "in", "sessionId": "incoming-session", "channel": "TELCO", "subscriber": "ba", "participant": "peer"})
+	open := p.read(t, "session.open")
+	if open["sessionId"] != "incoming-session" {
+		t.Fatal("Serve claimed the outgoing announcement", open)
+	}
+	p.reply(t, open, nil, "")
+	p.reply(t, p.read(t, "session.claim"), Object{"url": wsURL(f.server.URL) + "/voice", "token": "jwt"}, "")
+	v := receive(t, f.voices)
+	v.commandResponse(t, v.command(t, "call.answer"), "")
+	if m.opens.Load() != 1 {
+		t.Fatal("expected one incoming model session")
+	}
+	v.conn.Close()
+	cancel()
+	if err := receive(t, finished); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

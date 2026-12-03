@@ -113,7 +113,9 @@ func VoiceAgentFromEnv(sampleRate SampleRate, options *VoiceAgentOptions) (*Voic
 // IsServing reports whether Serve can currently accept PlaceCall requests.
 func (a *VoiceAgent) IsServing() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.serving != nil }
 
-// Serve bridges routed call announcements to a new model session for each call.
+// Serve bridges incoming call announcements to a new model session for each call.
+// Subscriber-originated outgoing announcements are ignored. Use Dial or PlaceCall
+// to initiate outbound model calls.
 func (a *VoiceAgent) Serve(ctx context.Context, m VoiceModel) error {
 	if absent(m) {
 		return ErrInvalidRequest
@@ -139,8 +141,7 @@ func (a *VoiceAgent) Serve(ctx context.Context, m VoiceModel) error {
 		return err
 	}
 	defer sm.Close()
-	handle := func(ctx context.Context, notification CallNotification) error {
-		n, _ := notification.notification()
+	sm.OnIncomingCall(func(ctx context.Context, n IncomingCallNotification) error {
 		id := n.SessionID
 		if id == "" {
 			id = NewSessionID()
@@ -149,7 +150,7 @@ func (a *VoiceAgent) Serve(ctx context.Context, m VoiceModel) error {
 		if err != nil {
 			return err
 		}
-		c, err := s.ProcessCall(ctx, notification)
+		c, err := s.ProcessCall(ctx, n)
 		if err != nil {
 			return err
 		}
@@ -163,9 +164,7 @@ func (a *VoiceAgent) Serve(ctx context.Context, m VoiceModel) error {
 			return err
 		}
 		return a.bridge(ctx, c, ms)
-	}
-	sm.OnIncomingCall(func(ctx context.Context, n IncomingCallNotification) error { return handle(ctx, n) })
-	sm.OnOutgoingCall(func(ctx context.Context, n OutgoingCallNotification) error { return handle(ctx, n) })
+	})
 	if err = sm.Connect(ctx); err != nil {
 		return err
 	}

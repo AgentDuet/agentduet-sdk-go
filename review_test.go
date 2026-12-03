@@ -94,7 +94,7 @@ func TestVoiceModelFailureCarriesCallID(t *testing.T) {
 }
 
 func TestVoiceAgentRemoteAudio(t *testing.T) {
-	for _, origin := range []CallOrigin{OriginAgent, OriginSubscriber} {
+	for _, origin := range []CallOrigin{OriginAgent, OriginParticipant} {
 		t.Run(string(origin), func(t *testing.T) {
 			f := newFixture(t, nil, SessionManagerConfig{})
 			a, err := NewVoiceAgent(f.sm.config, &VoiceAgentOptions{})
@@ -113,8 +113,8 @@ func TestVoiceAgentRemoteAudio(t *testing.T) {
 			p := receive(t, f.links)
 			command := "call.dial"
 			claim := "session.create_call"
-			if origin == OriginSubscriber {
-				p.send(t, Object{"type": "call.notify", "direction": "outgoing", "txnUuid": "out", "channel": "TELCO", "subscriber": "ba", "participant": "peer"})
+			if origin == OriginParticipant {
+				p.send(t, Object{"type": "call.notify", "direction": "incoming", "txnUuid": "in", "channel": "TELCO", "subscriber": "ba", "participant": "peer"})
 				command = "call.answer"
 				claim = "session.claim"
 			}
@@ -127,11 +127,15 @@ func TestVoiceAgentRemoteAudio(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := receive(t, m.session.pcm); !bytes.Equal(got, []byte{1, 42}) {
+			track := byte(1)
+			if origin == OriginParticipant {
+				track = 0
+			}
+			if got := receive(t, m.session.pcm); !bytes.Equal(got, []byte{track, 42}) {
 				t.Fatal(got)
 			}
 			v.conn.Close()
-			if origin == OriginSubscriber {
+			if origin == OriginParticipant {
 				stop()
 			}
 			if err := receive(t, finished); err != nil && !errors.Is(err, context.Canceled) {
@@ -201,7 +205,7 @@ func TestActualDownloadLimitAndStream(t *testing.T) {
 		return s.DownloadMediaAll(f.ctx, []MediaUID{DduetMediaAttachment{MediaUID: "m", SessionUID: "s", Size: 1}}, DownloadMediaOptions{MaxTotalBytes: 5})
 	})
 	p.reply(t, p.read(t, "dduet.media.urls"), Object{"media": []Object{{"mediaUid": "m", "token": "jwt", "downloadUrl": f.server.URL + "/media"}}}, "")
-	if r := success(t, batch)[0]; r.Data != nil || !errors.Is(r.Error, ErrMediaDownload) {
+	if r := success(t, batch)[0]; r.Data != nil || !errors.Is(r.Error, ErrMediaTooLarge) {
 		t.Fatal(r)
 	}
 	var dst bytes.Buffer
