@@ -17,15 +17,22 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-type TokenProvider func() (string, error)
+// TokenProvider returns a bearer token for one connection or HTTP request and must honor cancellation.
+type TokenProvider func(context.Context) (string, error)
+
+// SessionManagerConfig selects authentication, destination, call audio settings and an optional logger.
 type SessionManagerConfig struct {
 	APIKey, ConnectorUUID, CertPath, KeyPath string
+	Logger                                   *slog.Logger
 	TokenProvider                            TokenProvider
 	BaseURL                                  string
 	CallAudio                                CallAudioConfig
 }
 
-func (c SessionManagerConfig) Create() (SessionManagerConfig, error) {
+func (c SessionManagerConfig) normalized() (SessionManagerConfig, error) {
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
 	if c.BaseURL == "" {
 		c.BaseURL = DefaultBaseURL
 	}
@@ -54,51 +61,42 @@ func (c SessionManagerConfig) Create() (SessionManagerConfig, error) {
 		return c, fmt.Errorf("%w: configure exactly one authentication mode", ErrAuthentication)
 	}
 	if u.Scheme == "ws" && u.Hostname() != "localhost" && !net.ParseIP(u.Hostname()).IsLoopback() {
-		slog.Warn("AgentDuet credentials will travel over an unencrypted connection")
+		c.Logger.Warn("AgentDuet credentials will travel over an unencrypted connection")
 	}
 	c.CallAudio, err = c.CallAudio.defaults()
 	return c, err
 }
 func sdkHeaders() http.Header {
 	h := make(http.Header)
-	h.Set("x-sdk-client", "go/"+Version)
-	h.Set("x-sdk-version", Version)
+	h.Set("x-sdk-client", "go/"+SDKVersion)
+	h.Set("x-sdk-version", SDKVersion)
 	return h
 }
 func (c SessionManagerConfig) headers(ctx context.Context) (http.Header, error) {
 	h := sdkHeaders()
 	if c.TokenProvider != nil {
-		// The application owns the provider's lifetime. It may wait for an interactive
-		// login indefinitely, while the request or manager can still be canceled.
-		type tokenResult struct {
-			token string
-			err   error
-		}
-		ready := make(chan tokenResult, 1)
-		go func() { t, err := providerToken(c.TokenProvider); ready <- tokenResult{t, err} }()
-		select {
-		case <-ctx.Done():
+		token, err := providerToken(ctx, c.TokenProvider)
+		if ctx.Err() != nil {
 			return nil, ctx.Err()
-		case r := <-ready:
-			if r.err != nil {
-				return nil, r.err
-			}
-			h.Set("Authorization", "Bearer "+r.token)
 		}
+		if err != nil {
+			return nil, err
+		}
+		h.Set("Authorization", "Bearer "+token)
 	} else if c.APIKey != "" {
 		h.Set("x-api-key", c.APIKey)
 		h.Set("x-connector-uuid", c.ConnectorUUID)
 	}
 	return h, nil
 }
-func providerToken(p TokenProvider) (s string, err error) {
+func providerToken(ctx context.Context, p TokenProvider) (s string, err error) {
 	defer func() {
 		if recover() != nil {
 			s = ""
 			err = ErrTokenProvider
 		}
 	}()
-	s, err = p()
+	s, err = p(ctx)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrTokenProvider, err)
 	}

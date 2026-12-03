@@ -6,16 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
+	"reflect"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
+// MessageHandler processes one incoming message under the delivery context.
 type MessageHandler func(context.Context, IncomingMessage) error
+
+// IncomingCallHandler receives participant-originated call announcements.
 type IncomingCallHandler func(context.Context, IncomingCallNotification) error
+
+// OutgoingCallHandler receives subscriber-originated call announcements.
 type OutgoingCallHandler func(context.Context, OutgoingCallNotification) error
+
+// FunctionHandler processes an incoming function before its deadline.
 type FunctionHandler func(context.Context, *IncomingFunctionCall) error
 
 type deliveryState struct {
@@ -32,6 +40,7 @@ type push struct {
 	r  *managerRun
 }
 
+// OnIncomingMessage registers a message handler. Handlers for each message run in registration order.
 func (sm *SessionManager) OnIncomingMessage(h MessageHandler) {
 	if h != nil {
 		sm.mu.Lock()
@@ -39,6 +48,8 @@ func (sm *SessionManager) OnIncomingMessage(h MessageHandler) {
 		sm.mu.Unlock()
 	}
 }
+
+// OnIncomingCall registers a handler for participant-originated calls.
 func (sm *SessionManager) OnIncomingCall(h IncomingCallHandler) {
 	if h != nil {
 		sm.mu.Lock()
@@ -46,6 +57,8 @@ func (sm *SessionManager) OnIncomingCall(h IncomingCallHandler) {
 		sm.mu.Unlock()
 	}
 }
+
+// OnOutgoingCall registers a handler for subscriber-originated calls.
 func (sm *SessionManager) OnOutgoingCall(h OutgoingCallHandler) {
 	if h != nil {
 		sm.mu.Lock()
@@ -53,6 +66,8 @@ func (sm *SessionManager) OnOutgoingCall(h OutgoingCallHandler) {
 		sm.mu.Unlock()
 	}
 }
+
+// OnFunctionCall registers a handler for one unique function name.
 func (sm *SessionManager) OnFunctionCall(name string, h FunctionHandler) error {
 	if name == "" || h == nil {
 		return ErrInvalidRequest
@@ -200,15 +215,15 @@ func (sm *SessionManager) dispatch(e push) {
 		}
 		r.messages <- task
 	case "call.notify":
-		n := IncomingCallNotification{str(f, "txnUuid"), sub, peer, us, integer(f["createdAt"]), sessionID, conv}
+		n := IncomingCallNotification{str(f, "txnUuid"), sub, peer, us, wireTime(f["createdAt"]), sessionID, conv}
 		if str(f, "direction") == "outgoing" {
 			n.FromAddress, n.ToAddress = us, peer
 			for _, h := range sm.delivery.outgoing {
-				go invokeHandler(func() error { return h(r.ctx, OutgoingCallNotification(n)) })
+				go runHandler(sm.config.Logger, "outgoing call", "callId", n.CallID, func() error { return h(r.ctx, OutgoingCallNotification(n)) })
 			}
 		} else {
 			for _, h := range sm.delivery.incoming {
-				go invokeHandler(func() error { return h(r.ctx, n) })
+				go runHandler(sm.config.Logger, "incoming call", "callId", n.CallID, func() error { return h(r.ctx, n) })
 			}
 		}
 	case "fn.in":
@@ -220,28 +235,28 @@ func (sm *SessionManager) dispatch(e push) {
 		if args == nil {
 			args = Object{}
 		}
+		rawArgs, _ := json.Marshal(args)
 		fn := &IncomingFunctionCall{
 			ID: str(f, "id"), Channel: str(f, "channel"), SubscriberID: sub,
-			FromAddress: peer, ToAddress: us, Name: str(p, "call"), Args: args,
+			FromAddress: peer, ToAddress: us, Name: str(p, "call"), Args: rawArgs,
 			IdempotencyUID: str(p, "idempotencyUid"), UserUID: str(p, "userUid"), SessionUID: convo(p),
 			SessionID: sessionID, Conversation: conv, Payload: p,
-			functionState: &functionState{manager: sm, link: e.l},
+			functionState: &functionState{manager: sm, link: e.l, done: make(chan struct{}), disconnecting: make(chan struct{})},
 		}
 		if fn.ID == "" || fn.Channel == "" || peer.Value == "" {
-			slog.Warn("unaddressable function call", "id", fn.ID)
+			sm.config.Logger.Warn("unaddressable function call", "id", fn.ID)
 			return
 		}
 		if n := integer(p["timeoutMs"]); n > 0 {
-			fn.TimeoutMs = &n
-			d := time.Duration(min(n, int64(math.MaxInt64/time.Millisecond))) * time.Millisecond
-			fn.Deadline = e.at.Add(d)
+			fn.Timeout = wireDuration(n)
+			fn.Deadline = e.at.Add(fn.Timeout)
 		}
 		if fn.expired() {
-			slog.Debug("expired function call", "id", fn.ID)
+			sm.config.Logger.Debug("expired function call", "id", fn.ID)
 			return
 		}
 		if _, found := r.active[fn.ID]; found {
-			slog.Warn("duplicate active function call", "id", fn.ID)
+			sm.config.Logger.Warn("duplicate active function call", "id", fn.ID)
 			return
 		}
 		r.active[fn.ID] = fn
@@ -255,7 +270,7 @@ type messageTask struct {
 	handlers []MessageHandler
 }
 
-func (r *managerRun) handleMessages() {
+func (sm *SessionManager) handleMessages(r *managerRun) {
 	for {
 		select {
 		case <-r.ctx.Done():
@@ -267,47 +282,86 @@ func (r *managerRun) handleMessages() {
 			start := time.Now()
 			var first error
 			for _, h := range t.handlers {
-				if err := invokeHandler(func() error { return h(r.ctx, t.msg) }); err != nil && first == nil {
+				if err := runHandler(sm.config.Logger, "message", "messageId", t.msg.ID, func() error { return h(r.ctx, t.msg) }); err != nil && first == nil {
 					first = err
 				}
 			}
 			a := Object{"outcome": "ok", "handlerMs": time.Since(start).Milliseconds()}
 			if first != nil {
 				a["outcome"] = "error"
-				a["error"] = clipUTF16(fmt.Sprintf("%T: %v", first, first), 512)
+				a["error"] = clipUTF16(messageError(first), 512)
 			}
 			t.event.report("msg.done", a)
 		}
 	}
 }
+
+// messageError keeps the full context and identifies the most specific named cause.
+func messageError(err error) string {
+	name := "error"
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		t := reflect.TypeOf(cause)
+		if t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		if t.PkgPath() != "errors" && t.PkgPath() != "fmt" && t.Name() != "" {
+			name = t.Name()
+		}
+	}
+	return name + ": " + err.Error()
+}
+
+type handlerPanic struct {
+	kind  string
+	stack []byte
+}
+
+func (p *handlerPanic) Error() string { return "handler panic (" + p.kind + ")" }
+
+// Function handlers use invokeHandler separately to keep their diagnostics confidential.
+func runHandler(logger *slog.Logger, kind, key, id string, f func() error) (err error) {
+	err = invokeHandler(f)
+	if err != nil {
+		attrs := []any{"handler", kind, key, id, "error", err}
+		var p *handlerPanic
+		if errors.As(err, &p) {
+			attrs = append(attrs, "stack", string(p.stack))
+		}
+		logger.Warn("handler failed", attrs...)
+	}
+	return err
+}
 func invokeHandler(f func() error) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
-			err = fmt.Errorf("handler panic (%T)", v)
+			err = &handlerPanic{fmt.Sprintf("%T", v), debug.Stack()}
 		}
 	}()
 	return f()
 }
 
+// FunctionResultOutcome reports whether the server accepted a function result.
 type FunctionResultOutcome struct {
 	Success      bool
 	ErrorCode    MessageErrorCode
 	ErrorContent any
 }
 
+// IncomingFunctionCall contains a function invocation. Args and Payload are confidential.
 type IncomingFunctionCall struct {
 	ID, Channel, SubscriberID                                    string
 	FromAddress, ToAddress                                       Address
 	Name                                                         string
-	Args                                                         Object `json:"-"`
+	Args                                                         json.RawMessage `json:"-"`
 	IdempotencyUID, UserUID, SessionUID, SessionID, Conversation string
-	TimeoutMs                                                    *int64
+	Timeout                                                      time.Duration
 	Deadline                                                     time.Time
 	Payload                                                      Object `json:"-"`
 	*functionState
 }
 type functionContextKey struct{}
 type functionState struct {
+	done, disconnecting chan struct{}
 	finishAfterShutdown bool // guarded by manager.mu
 	manager             *SessionManager
 	link                *smLink
@@ -316,9 +370,12 @@ type functionState struct {
 	settled             bool
 }
 
+// String uses a value receiver so formatted copies also redact confidential data.
 func (fn IncomingFunctionCall) String() string {
 	return fmt.Sprintf("IncomingFunctionCall(%q, %q)", fn.ID, fn.Name)
 }
+
+// GoString formats identifying metadata for Go-syntax diagnostics.
 func (fn IncomingFunctionCall) GoString() string { return fn.String() }
 
 // LogValue exposes only the metadata needed to identify a function call.
@@ -326,17 +383,22 @@ func (fn IncomingFunctionCall) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("id", fn.ID), slog.String("name", fn.Name))
 }
 
+// ConvoID returns the DDUET conversation identifier.
 func (fn *IncomingFunctionCall) ConvoID() string { return fn.SessionUID }
-func (fn *IncomingFunctionCall) Remaining() *time.Duration {
+
+// Remaining returns the time left to answer and whether the server supplied a deadline.
+func (fn *IncomingFunctionCall) Remaining() (time.Duration, bool) {
 	if fn.Deadline.IsZero() {
-		return nil
+		return 0, false
 	}
 	d := max(time.Duration(0), time.Until(fn.Deadline))
-	return &d
+	return d, true
 }
 func (fn *IncomingFunctionCall) expired() bool {
 	return !fn.Deadline.IsZero() && !time.Now().Before(fn.Deadline)
 }
+
+// ProcessFunctionCall claims a delivered function for this subscriber session.
 func (s *Session) ProcessFunctionCall(ctx context.Context, fn *IncomingFunctionCall) error {
 	if fn == nil || fn.functionState == nil || s.sm != fn.manager {
 		return ErrInvalidRequest
@@ -362,6 +424,8 @@ func (s *Session) ProcessFunctionCall(ctx context.Context, fn *IncomingFunctionC
 	}
 	return err
 }
+
+// SendFunctionResult submits a result for a function claimed by this session.
 func (s *Session) SendFunctionResult(ctx context.Context, fn *IncomingFunctionCall, status int, result any) (FunctionResultOutcome, error) {
 	if fn == nil || fn.functionState == nil || fn.manager != s.sm {
 		return FunctionResultOutcome{}, ErrInvalidRequest
@@ -373,6 +437,8 @@ func (s *Session) SendFunctionResult(ctx context.Context, fn *IncomingFunctionCa
 	}
 	return fn.answer(ctx, status, result)
 }
+
+// Reject declines an unclaimed function with a 4xx or 5xx status.
 func (fn *IncomingFunctionCall) Reject(ctx context.Context, status int) (FunctionResultOutcome, error) {
 	if fn == nil || fn.functionState == nil {
 		return FunctionResultOutcome{}, ErrInvalidRequest
@@ -410,7 +476,7 @@ func (fn *IncomingFunctionCall) answer(ctx context.Context, status int, result a
 	return out, err
 }
 func (sm *SessionManager) handleFunction(r *managerRun, fn *IncomingFunctionCall, h FunctionHandler) {
-	defer func() { sm.mu.Lock(); delete(r.active, fn.ID); sm.mu.Unlock() }()
+	defer func() { sm.mu.Lock(); delete(r.active, fn.ID); close(fn.done); sm.retireRunLocked(r); sm.mu.Unlock() }()
 	if r.ctx.Err() != nil || fn.expired() {
 		return
 	}
@@ -427,21 +493,25 @@ func (sm *SessionManager) handleFunction(r *managerRun, fn *IncomingFunctionCall
 	status := 500
 	if h == nil {
 		status = 501
-		slog.Warn("no function handler", "id", fn.ID, "name", fn.Name)
+		sm.config.Logger.Warn("no function handler", "id", fn.ID, "name", fn.Name)
 	} else if err := invokeHandler(func() error { return h(ctx, fn) }); err != nil {
 		if errors.Is(err, ErrFunctionCallNotFound) {
 			fn.mu.Lock()
 			settled := fn.settled
 			fn.mu.Unlock()
 			if settled {
-				slog.Debug("function call already settled", "id", fn.ID)
+				sm.config.Logger.Debug("function call already settled", "id", fn.ID)
 				return
 			}
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Warn("function handler failed", "id", fn.ID, "errorType", fmt.Sprintf("%T", err))
+		kind := fmt.Sprintf("%T", err)
+		if p, ok := err.(*handlerPanic); ok {
+			kind = p.kind
+		}
+		sm.config.Logger.Warn("function handler failed", "id", fn.ID, "errorType", kind)
 	}
 	fn.mu.Lock()
 	defer fn.mu.Unlock()
@@ -455,7 +525,7 @@ func (sm *SessionManager) handleFunction(r *managerRun, fn *IncomingFunctionCall
 	}
 	// Pin the safety net to the delivery socket, including across a reconnect race.
 	if h != nil {
-		slog.Warn("function call ended without a final answer", "id", fn.ID)
+		sm.config.Logger.Warn("function call ended without a final answer", "id", fn.ID)
 	}
 	_, _ = fn.link.request(r.ctx, fn.answerFrame(status, nil), requestTimeout)
 }

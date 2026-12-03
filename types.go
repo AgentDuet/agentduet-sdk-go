@@ -6,16 +6,25 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"time"
 )
 
-const Version = "1.1.0b11"
+// ProtocolVersion identifies the implemented AgentDuet wire protocol.
+const ProtocolVersion = "1.1.0b11"
+
+// SDKVersion identifies this pre-release Go client in HTTP and WebSocket headers.
+const SDKVersion = "0.1.0-dev"
+
+// DefaultBaseURL is the production session-manager WebSocket base URL.
 const DefaultBaseURL = "wss://wss-prod.agentduet.com"
 
+// Object represents an open JSON object for channel-specific data and unknown wire fields.
 type Object = map[string]any
 
+// NewSessionID generates a random UUID for a new session.
 func NewSessionID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -54,6 +63,15 @@ func convo(m Object) string {
 	}
 	return optional(str(m, "sessionUid"))
 }
+func wireTime(v any) time.Time {
+	if v == nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(integer(v)).UTC()
+}
+func wireDuration(ms int64) time.Duration {
+	return time.Duration(max(int64(0), min(ms, int64(math.MaxInt64/time.Millisecond)))) * time.Millisecond
+}
 func integer(v any) int64 {
 	switch n := v.(type) {
 	case json.Number:
@@ -84,43 +102,53 @@ func objects(v any) []Object {
 	return out
 }
 
+// Network identifies a supported communication channel.
 type Network string
 
+// Networks recognized by this version of the protocol.
 const (
-	TELCO          Network = "TELCO"
-	WA             Network = "WA"
-	DDUET          Network = "DDUET"
-	UnknownNetwork Network = "UNKNOWN"
+	NetworkTelco    Network = "TELCO"
+	NetworkWhatsApp Network = "WA"
+	NetworkDDUET    Network = "DDUET"
+	NetworkUnknown  Network = "UNKNOWN"
 )
 
 func parseNetwork(v string) Network {
 	switch Network(v) {
-	case TELCO, WA, DDUET:
+	case NetworkTelco, NetworkWhatsApp, NetworkDDUET:
 		return Network(v)
 	}
-	return UnknownNetwork
+	return NetworkUnknown
 }
 
+// Address pairs a network with its channel-specific identifier.
 type Address struct {
 	Network Network `json:"network"`
 	Value   string  `json:"value"`
 }
 
-func Telco(v string) Address    { return Address{TELCO, v} }
-func Whatsapp(v string) Address { return Address{WA, v} }
-func Dduet(v string) Address    { return Address{DDUET, v} }
+// Telco constructs a telephone-network address.
+func Telco(v string) Address { return Address{NetworkTelco, v} }
+
+// Whatsapp constructs a WhatsApp address.
+func Whatsapp(v string) Address { return Address{NetworkWhatsApp, v} }
+
+// Dduet constructs an address from a DDUET participant ID.
+func Dduet(v string) Address { return Address{NetworkDDUET, v} }
 func (a Address) validate() error {
-	if parseNetwork(string(a.Network)) == UnknownNetwork || optional(a.Value) == "" {
+	if parseNetwork(string(a.Network)) == NetworkUnknown || optional(a.Value) == "" {
 		return fmt.Errorf("%w: address requires a known network and value", ErrInvalidRequest)
 	}
 	return nil
 }
-func (a Address) ToDict() Object { return Object{"network": string(a.Network), "value": a.Value} }
-func AddressFromDict(m Object) Address {
+func addressFromWire(m Object) Address {
 	return Address{parseNetwork(str(m, "network")), str(m, "value")}
 }
 
+// SampleRate is the mono PCM sampling frequency in hertz.
 type SampleRate = int
+
+// CallAudioConfig sets the PCM rate, playback buffer bytes and receive queue capacity per track.
 type CallAudioConfig struct {
 	SampleRate          SampleRate `json:"sample_rate"`
 	BufferSize          int        `json:"buffer_size"`
@@ -142,28 +170,27 @@ func (a CallAudioConfig) defaults() (CallAudioConfig, error) {
 	}
 	return a, nil
 }
-func (a CallAudioConfig) ToDict() Object {
-	return Object{"sample_rate": a.SampleRate, "buffer_size": a.BufferSize, "inbound_queue_maxsize": a.InboundQueueMaxsize}
-}
-func CallAudioConfigFromDict(m Object) (CallAudioConfig, error) {
-	return (CallAudioConfig{int(integer(m["sample_rate"])), int(integer(m["buffer_size"])), int(integer(m["inbound_queue_maxsize"]))}).defaults()
-}
 
+// InboundCallMode selects which incoming calls the connector receives.
 type InboundCallMode string
 
+// Supported inbound call routing modes.
 const (
-	All        InboundCallMode = "ALL"
-	MissedOnly InboundCallMode = "MISSED_ONLY"
-	No         InboundCallMode = "NO"
+	InboundCallAll        InboundCallMode = "ALL"
+	InboundCallMissedOnly InboundCallMode = "MISSED_ONLY"
+	InboundCallNo         InboundCallMode = "NO"
 )
 
+// CallFallback selects the server action when no agent answers.
 type CallFallback string
 
+// Supported fallback actions for unanswered calls.
 const (
-	Drop                 CallFallback = "DROP"
-	ConnectToDestination CallFallback = "CONNECT_TO_DESTINATION"
+	FallbackDrop                 CallFallback = "DROP"
+	FallbackConnectToDestination CallFallback = "CONNECT_TO_DESTINATION"
 )
 
+// TriggerConditions sets call and message routing for a connector.
 type TriggerConditions struct {
 	InboundCall                                   InboundCallMode
 	OutboundCall, InboundMessage, OutboundMessage bool
@@ -172,16 +199,17 @@ type TriggerConditions struct {
 	DropMessage                                   *string
 }
 
-func (c TriggerConditions) ToFrameData() (Object, error) {
-	if c.InboundCall == "" {
-		c.InboundCall = All
+func (c TriggerConditions) frameData() (Object, error) {
+	mode := c.InboundCall
+	if mode == "" {
+		mode = InboundCallAll
 	}
-	if c.InboundCall != All && c.InboundCall != MissedOnly && c.InboundCall != No {
+	if mode != InboundCallAll && mode != InboundCallMissedOnly && mode != InboundCallNo {
 		return nil, fmt.Errorf("%w: invalid inboundCall", ErrInvalidRequest)
 	}
-	d := Object{"inboundCall": c.InboundCall, "outboundCall": c.OutboundCall, "inboundMessage": c.InboundMessage, "outboundMessage": c.OutboundMessage}
+	d := Object{"inboundCall": mode, "outboundCall": c.OutboundCall, "inboundMessage": c.InboundMessage, "outboundMessage": c.OutboundMessage}
 	if c.CallFallback != "" {
-		if c.CallFallback != Drop && c.CallFallback != ConnectToDestination {
+		if c.CallFallback != FallbackDrop && c.CallFallback != FallbackConnectToDestination {
 			return nil, fmt.Errorf("%w: invalid callFallback", ErrInvalidRequest)
 		}
 		d["callFallback"] = c.CallFallback
@@ -191,7 +219,7 @@ func (c TriggerConditions) ToFrameData() (Object, error) {
 	}
 	if c.DropMessage != nil {
 		s := strings.TrimSpace(*c.DropMessage)
-		if c.CallFallback != Drop || s == "" || len([]rune(s)) > 500 {
+		if c.CallFallback != FallbackDrop || s == "" || len([]rune(s)) > 500 {
 			return nil, fmt.Errorf("%w: dropMessage requires DROP and 1 to 500 characters", ErrInvalidRequest)
 		}
 		d["dropMessage"] = s
@@ -199,69 +227,42 @@ func (c TriggerConditions) ToFrameData() (Object, error) {
 	return d, nil
 }
 
-type TriggerConditionsBuilder struct{ config TriggerConditions }
+// Validate checks the routing fields and their combinations.
+func (c TriggerConditions) Validate() error { _, err := c.frameData(); return err }
 
-func NewTriggerConditionsBuilder() *TriggerConditionsBuilder {
-	return &TriggerConditionsBuilder{TriggerConditions{InboundCall: All, InboundMessage: true}}
-}
-func (b *TriggerConditionsBuilder) InboundCall(v InboundCallMode) *TriggerConditionsBuilder {
-	b.config.InboundCall = v
-	return b
-}
-func (b *TriggerConditionsBuilder) OutboundCall(v bool) *TriggerConditionsBuilder {
-	b.config.OutboundCall = v
-	return b
-}
-func (b *TriggerConditionsBuilder) InboundMessage(v bool) *TriggerConditionsBuilder {
-	b.config.InboundMessage = v
-	return b
-}
-func (b *TriggerConditionsBuilder) OutboundMessage(v bool) *TriggerConditionsBuilder {
-	b.config.OutboundMessage = v
-	return b
-}
-func (b *TriggerConditionsBuilder) CallFallback(v CallFallback) *TriggerConditionsBuilder {
-	b.config.CallFallback = v
-	return b
-}
-func (b *TriggerConditionsBuilder) FallbackRecording(v bool) *TriggerConditionsBuilder {
-	b.config.FallbackRecording = &v
-	return b
-}
-func (b *TriggerConditionsBuilder) DropMessage(v string) *TriggerConditionsBuilder {
-	b.config.DropMessage = &v
-	return b
-}
-func (b *TriggerConditionsBuilder) Build() (TriggerConditions, error) {
-	_, err := b.config.ToFrameData()
-	return b.config, err
-}
-
+// SessionInfo summarizes a session returned by the HTTP listing endpoint.
 type SessionInfo struct {
 	SessionID, SubscriberID   string
 	Participants              []Address
-	CreatedAt, LastActivityAt int64
+	CreatedAt, LastActivityAt time.Time
 }
 
-func SessionInfoFromDict(m Object) SessionInfo {
-	s := SessionInfo{SessionID: str(m, "sessionId"), SubscriberID: str(m, "subscriber"), CreatedAt: integer(m["createdAt"]), LastActivityAt: integer(m["lastActivityAt"])}
+func sessionInfoFromWire(m Object) SessionInfo {
+	s := SessionInfo{SessionID: str(m, "sessionId"), SubscriberID: str(m, "subscriber"), CreatedAt: wireTime(m["createdAt"]), LastActivityAt: wireTime(m["lastActivityAt"])}
 	for _, p := range objects(m["participants"]) {
-		s.Participants = append(s.Participants, AddressFromDict(p))
+		s.Participants = append(s.Participants, addressFromWire(p))
 	}
 	return s
 }
 
+// IncomingCallNotification describes a call from the participant to the subscriber.
 type IncomingCallNotification struct {
 	CallID, SubscriberID    string
 	FromAddress, ToAddress  Address
-	CreatedAt               int64
+	CreatedAt               time.Time
 	SessionID, Conversation string
 }
+
+// OutgoingCallNotification describes a call from the subscriber to the participant.
 type OutgoingCallNotification IncomingCallNotification
 
+// Network identifies a supported communication channel.
 func (n IncomingCallNotification) Network() Network { return n.FromAddress.Network }
+
+// Network identifies a supported communication channel.
 func (n OutgoingCallNotification) Network() Network { return n.ToAddress.Network }
 
+// IncomingMessage retains the channel-specific payload as an open JSON object.
 type IncomingMessage struct {
 	ID, SubscriberID        string
 	FromAddress, ToAddress  Address
@@ -269,48 +270,69 @@ type IncomingMessage struct {
 	SessionID, Conversation string
 }
 
+// Network identifies a supported communication channel.
 func (m IncomingMessage) Network() Network { return m.FromAddress.Network }
 
+// DduetMessage exposes the DDUET envelope of an incoming message.
 type DduetMessage struct {
 	SessionUID, MsgUID, BAUID, UserUID, Sender string
 	Content, UserMetadata, Raw                 Object
 }
 
+// Dduet decodes the DDUET envelope or returns nil for other channels.
 func (m IncomingMessage) Dduet() *DduetMessage {
-	if m.Network() != DDUET {
+	if m.Network() != NetworkDDUET {
 		return nil
 	}
 	p := m.Payload
 	return &DduetMessage{convo(p), str(p, "msgUid"), str(p, "baUid"), str(p, "userUid"), str(p, "sender"), object(p["content"]), object(p["userMetadata"]), p}
 }
+
+// ConvoID returns the DDUET conversation identifier.
 func (m DduetMessage) ConvoID() string { return m.SessionUID }
+
+// Parts returns the ordered content parts in the incoming message.
 func (m DduetMessage) Parts() []Object { return objects(m.Content["parts"]) }
 
+// CallOrigin identifies the party that initiated a call.
 type CallOrigin string
 
+// Possible initiators of a call.
 const (
-	Agent       CallOrigin = "AGENT"
-	Subscriber  CallOrigin = "SUBSCRIBER"
-	Participant CallOrigin = "PARTICIPANT"
+	OriginAgent       CallOrigin = "AGENT"
+	OriginSubscriber  CallOrigin = "SUBSCRIBER"
+	OriginParticipant CallOrigin = "PARTICIPANT"
 )
 
+// CallState describes the current lifecycle stage of a voice socket.
 type CallState string
 
+// Voice connection lifecycle states.
 const (
-	New        CallState = "NEW"
-	Opening    CallState = "OPENING"
-	Ringing    CallState = "RINGING"
-	Live       CallState = "LIVE"
-	Terminated CallState = "TERMINATED"
+	CallStateNew        CallState = "NEW"
+	CallStateOpening    CallState = "OPENING"
+	CallStateRinging    CallState = "RINGING"
+	CallStateLive       CallState = "LIVE"
+	CallStateTerminated CallState = "TERMINATED"
 )
 
+// CallEvent identifies an asynchronous voice event.
 type CallEvent string
 
+// Voice callback event names.
 const (
-	Hangup         CallEvent = "call.terminated"
-	CallEventError CallEvent = "call.error"
+	CallEventHangup CallEvent = "call.terminated"
+	CallEventError  CallEvent = "call.error"
 )
 
+// CallEventData describes a hangup or call error and retains vendor-specific fields.
+type CallEventData struct {
+	Reason, Code, Message string
+	Raw                   Object
+}
+
+// CommandResult retains the wire response. A refused voice command returns both
+// this result and an SDKError so callers can inspect the raw result payload.
 type CommandResult struct {
 	Success                 bool
 	ErrorCode, ErrorMessage string

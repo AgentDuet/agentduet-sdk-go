@@ -100,7 +100,7 @@ func fixtureWithTimeout(t *testing.T, extra http.Handler, cfg SessionManagerConf
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { f.sm.Disconnect(); cancel(); server.Close() })
+	t.Cleanup(func() { f.sm.Close(); cancel(); server.Close() })
 	return f
 }
 func wsURL(httpURL string) string { return "ws" + strings.TrimPrefix(httpURL, "http") }
@@ -172,7 +172,7 @@ func success[T any](t *testing.T, ch <-chan result[T]) T {
 }
 func (f *fixture) session(t *testing.T, p *peer) *Session {
 	t.Helper()
-	ch := async(func() (*Session, error) { return f.sm.OpenSession(f.ctx, "sid", "ba", Dduet("user")) })
+	ch := async(func() (*Session, error) { return f.sm.OpenSession(f.ctx, "sid", "ba", &Address{NetworkDDUET, "user"}) })
 	r := p.read(t, "session.open")
 	if r["participant"] != "user" || r["channel"] != "DDUET" {
 		t.Fatal(r)
@@ -193,7 +193,7 @@ func TestSessionMessagingAndConversation(t *testing.T) {
 	f := newFixture(t, nil, SessionManagerConfig{})
 	p := f.connect(t)
 	s := f.session(t, p)
-	if p.header.Get("x-api-key") != "key" || p.header.Get("x-connector-uuid") != "connector" || p.header.Get("x-sdk-client") != "go/1.1.0b11" || p.header.Get("x-sdk-version") != Version {
+	if p.header.Get("x-api-key") != "key" || p.header.Get("x-connector-uuid") != "connector" || p.header.Get("x-sdk-client") != "go/"+SDKVersion || p.header.Get("x-sdk-version") != SDKVersion {
 		t.Fatal(p.header)
 	}
 	ch := async(func() (SendMessageResult, error) {
@@ -215,7 +215,7 @@ func TestSessionMessagingAndConversation(t *testing.T) {
 		t.Fatal(retry)
 	}
 	p.reply(t, retry, Object{"sessionUid": "old", "convoId": "new"}, "")
-	if got := success(t, ch); !got.Success || got.DduetConvoID() != "new" {
+	if got := success(t, ch); !got.Success || got.DduetSessionUID() != "new" {
 		t.Fatal(got)
 	}
 	for _, tt := range []struct {
@@ -225,9 +225,9 @@ func TestSessionMessagingAndConversation(t *testing.T) {
 	}{{"", "minted", "minted"}, {"given", nil, "given"}, {"given", "  ", "given"}} {
 		next := async(func() (*Call, error) {
 			if tt.request == "" {
-				return s.MakeCall(f.ctx, Dduet("user"))
+				return s.MakeCall(f.ctx, Dduet("user"), MakeCallOptions{})
 			}
-			return s.MakeCall(f.ctx, Dduet("user"), tt.request)
+			return s.MakeCall(f.ctx, Dduet("user"), MakeCallOptions{Conversation: tt.request})
 		})
 		r = p.read(t, "session.create_call")
 		if (r["conversation"] != nil) != (tt.request != "") || r["subscriber"] != "ba" {
@@ -239,12 +239,12 @@ func TestSessionMessagingAndConversation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		restored, err := CallFromJSON(b)
-		if err != nil || restored.Conversation() != tt.want || restored.Origin() != Agent {
+		restored, err := CallFromJSON(b, nil)
+		if err != nil || restored.Conversation() != tt.want || restored.Origin() != OriginAgent {
 			t.Fatalf("handoff: %v, %v", restored, err)
 		}
 	}
-	failed := async(func() (*Call, error) { return s.MakeCall(f.ctx, Dduet("user")) })
+	failed := async(func() (*Call, error) { return s.MakeCall(f.ctx, Dduet("user"), MakeCallOptions{}) })
 	p.reply(t, p.read(t, "session.create_call"), nil, "NOT_SUBSCRIBED")
 	if !errors.Is(receive(t, failed).err, ErrNotSubscribed) {
 		t.Fatal("missing NOT_SUBSCRIBED")
@@ -332,7 +332,7 @@ func TestDeliveryGateAndFunctionSafetyNet(t *testing.T) {
 func TestFunctionCallLogRedaction(t *testing.T) {
 	fn := IncomingFunctionCall{
 		ID: "call-id", Name: "call-name",
-		Args: Object{"arg": "private-argument"}, Payload: Object{"key": "private-payload"},
+		Args: json.RawMessage(`{"arg":"private-argument"}`), Payload: Object{"key": "private-payload"},
 	}
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
@@ -380,12 +380,12 @@ func TestTokenRefreshAndLoss(t *testing.T) {
 	var n atomic.Int32
 	signedOut := errors.New("signed out")
 	extra := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("subscriber") != "ba" || r.Header.Get("Authorization") != "Bearer t2" || r.Header.Get("x-sdk-version") != Version {
+		if r.URL.Query().Get("subscriber") != "ba" || r.Header.Get("Authorization") != "Bearer t2" || r.Header.Get("x-sdk-version") != SDKVersion {
 			t.Error("incorrect REST request")
 		}
 		fmt.Fprint(w, `{"items":[{"sessionId":"sid","subscriber":"ba","participants":[{"network":"FUTURE","value":"x"}]}]}`)
 	})
-	f := newFixture(t, extra, SessionManagerConfig{TokenProvider: func() (string, error) {
+	f := newFixture(t, extra, SessionManagerConfig{TokenProvider: func(context.Context) (string, error) {
 		i := n.Add(1)
 		if i >= 4 {
 			return "", signedOut
@@ -397,12 +397,12 @@ func TestTokenRefreshAndLoss(t *testing.T) {
 		t.Fatal(p.header)
 	}
 	items, err := f.sm.ListSessions(f.ctx, "ba", 0, 50)
-	if err != nil || len(items) != 1 || items[0].Participants[0].Network != UnknownNetwork {
+	if err != nil || len(items) != 1 || items[0].Participants[0].Network != NetworkUnknown {
 		t.Fatal(items, err)
 	}
 	loop := make(chan error, 1)
-	go func() { loop <- f.sm.RunForever(f.ctx) }()
-	pending := async(func() (*Session, error) { return f.sm.OpenSession(f.ctx, "unanswered", "ba") })
+	go func() { loop <- f.sm.Run(f.ctx) }()
+	pending := async(func() (*Session, error) { return f.sm.OpenSession(f.ctx, "unanswered", "ba", nil) })
 	p.read(t, "session.open")
 	p.conn.Close()
 	if !errors.Is(receive(t, pending).err, ErrTransport) {
@@ -422,23 +422,25 @@ func TestTokenRefreshAndLoss(t *testing.T) {
 }
 
 func TestConfigAndValidation(t *testing.T) {
-	for _, c := range []SessionManagerConfig{{}, {APIKey: "x"}, {CertPath: "x"}, {APIKey: "x", ConnectorUUID: "id", TokenProvider: func() (string, error) { return "", nil }}} {
-		if _, err := c.Create(); err == nil {
+	for _, c := range []SessionManagerConfig{{}, {APIKey: "x"}, {CertPath: "x"}, {APIKey: "x", ConnectorUUID: "id", TokenProvider: func(context.Context) (string, error) { return "", nil }}} {
+		if _, err := c.normalized(); err == nil {
 			t.Fatal("accepted conflicting or incomplete auth")
 		}
 	}
-	if _, err := CallFromJSON([]byte(`{"id":"id","session_url":"ws://host","session_token":"x"}`)); !errors.Is(err, ErrCallState) {
+	if _, err := CallFromJSON([]byte(`{"id":"id","session_url":"ws://host","session_token":"x"}`), nil); !errors.Is(err, ErrCallState) {
 		t.Fatal(err)
 	}
-	c, err := NewTriggerConditionsBuilder().CallFallback(Drop).DropMessage(" goodbye ").FallbackRecording(false).Build()
+	msg, record := " goodbye ", false
+	c := TriggerConditions{CallFallback: FallbackDrop, DropMessage: &msg, FallbackRecording: &record}
+	err := c.Validate()
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := c.ToFrameData()
+	d, err := c.frameData()
 	if err != nil || d["dropMessage"] != "goodbye" || d["fallbackRecording"] != false {
 		t.Fatal(d, err)
 	}
-	if _, err = NewTriggerConditionsBuilder().DropMessage("x").Build(); err == nil {
+	if err = (TriggerConditions{DropMessage: &msg}).Validate(); err == nil {
 		t.Fatal("missing fallback")
 	}
 	if got := clipUTF16(strings.Repeat("a", 511)+"🙂", 512); len(got) != 511 {
@@ -449,7 +451,7 @@ func TestConcurrentResponseCorrelation(t *testing.T) {
 	f := newFixture(t, nil, SessionManagerConfig{})
 	p := f.connect(t)
 	start := func(id string) <-chan result[*Session] {
-		return async(func() (*Session, error) { return f.sm.OpenSession(f.ctx, id, "ba") })
+		return async(func() (*Session, error) { return f.sm.OpenSession(f.ctx, id, "ba", nil) })
 	}
 	a, b := start("A"), start("B")
 	first, second := p.read(t, "session.open"), p.read(t, "session.open")

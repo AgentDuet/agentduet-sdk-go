@@ -15,16 +15,18 @@ func (c *Call) wakeAudio() {
 	default:
 	}
 }
+
+// SendAudio queues mono signed 16-bit little-endian PCM. ErrBufferFull leaves the chunk unqueued.
 func (c *Call) SendAudio(ctx context.Context, pcm []byte) error {
 	if len(pcm)%2 != 0 {
 		return fmt.Errorf("%w: PCM must contain complete 16-bit samples", ErrInvalidRequest)
 	}
-	if err := c.open(ctx, false, false); err != nil {
+	if err := c.open(ctx, ""); err != nil {
 		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state == Terminated {
+	if c.state == CallStateTerminated {
 		return ErrCallClosed
 	}
 	if len(pcm) > c.blob.Audio.BufferSize-c.buffer.Len() {
@@ -34,7 +36,9 @@ func (c *Call) SendAudio(ctx context.Context, pcm []byte) error {
 	c.wakeAudio()
 	return nil
 }
-func (c *Call) GetSendAudioBufferSize() int { c.mu.Lock(); defer c.mu.Unlock(); return c.buffer.Len() }
+
+// SendAudioBufferLen reports the number of PCM bytes waiting for send credit.
+func (c *Call) SendAudioBufferLen() int { c.mu.Lock(); defer c.mu.Unlock(); return c.buffer.Len() }
 func (c *Call) updateFlow(kind string, d Object) {
 	unit := int64(c.blob.Audio.SampleRate / 1000 * 2)
 	c.mu.Lock()
@@ -86,7 +90,7 @@ func (c *Call) pumpAudio(v *socket) {
 func (c *Call) nextAudioFrame() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.haveFlow || c.state == Terminated {
+	if !c.haveFlow || c.state == CallStateTerminated {
 		return nil
 	}
 	credit := c.windowBytes + c.drainedBytes - c.sentBytes
@@ -134,7 +138,7 @@ func (c *Call) receiveAudio(p []byte) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state == Terminated {
+	if c.state == CallStateTerminated {
 		return
 	}
 	q := c.caller.audio

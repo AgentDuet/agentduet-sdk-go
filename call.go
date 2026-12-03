@@ -25,17 +25,21 @@ type callBlob struct {
 	Conversation string          `json:"conversation,omitempty"`
 }
 
+// CallParty provides the address and received audio for one call leg.
 type CallParty struct {
 	value string
 	audio chan []byte
 }
 
+// Value returns the wire address of the call leg.
 func (p *CallParty) Value() string { return p.value }
 
 // AudioStream closes when the call terminates. Each chunk is signed little-endian mono PCM.
 func (p *CallParty) AudioStream() <-chan []byte { return p.audio }
 
+// Call owns a per-call voice socket, its parties and its audio buffers.
 type Call struct {
+	logger         *slog.Logger
 	blob           callBlob
 	caller, callee CallParty
 
@@ -44,7 +48,7 @@ type Call struct {
 	voice        *socket
 	opened, done chan struct{}
 	pending      map[string]chan CommandResult
-	handlers     map[CallEvent][]func(Object)
+	handlers     map[CallEvent][]func(CallEventData)
 
 	audioWrite                                       sync.Mutex
 	wake                                             chan struct{}
@@ -54,8 +58,8 @@ type Call struct {
 	seq                                              uint16
 }
 
-func newCall(b callBlob) (*Call, error) {
-	if b.Origin != Agent && b.Origin != Participant && b.Origin != Subscriber {
+func newCall(b callBlob, logger *slog.Logger) (*Call, error) {
+	if b.Origin != OriginAgent && b.Origin != OriginParticipant && b.Origin != OriginSubscriber {
 		return nil, fmt.Errorf("%w: missing or unknown call origin", ErrCallState)
 	}
 	if b.ID == "" || b.URL == "" || b.Token == "" {
@@ -70,28 +74,48 @@ func newCall(b callBlob) (*Call, error) {
 	b.Participant.Network = parseNetwork(string(b.Participant.Network))
 	party := func(value string) CallParty { return CallParty{value, make(chan []byte, b.Audio.InboundQueueMaxsize)} }
 	return &Call{
-		blob: b, caller: party(b.Caller), callee: party(b.Callee), state: New,
+		logger: logger, blob: b, caller: party(b.Caller), callee: party(b.Callee), state: CallStateNew,
 		opened: make(chan struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1),
-		pending: make(map[string]chan CommandResult), handlers: make(map[CallEvent][]func(Object)),
+		pending: make(map[string]chan CommandResult), handlers: make(map[CallEvent][]func(CallEventData)),
 	}, nil
 }
-func (c *Call) ID() string                   { return c.blob.ID }
-func (c *Call) State() CallState             { c.mu.Lock(); defer c.mu.Unlock(); return c.state }
-func (c *Call) Origin() CallOrigin           { return c.blob.Origin }
-func (c *Call) Caller() *CallParty           { return &c.caller }
-func (c *Call) Callee() *CallParty           { return &c.callee }
-func (c *Call) Participant() Address         { return c.blob.Participant }
-func (c *Call) SubscriberID() string         { return c.blob.Subscriber }
-func (c *Call) Conversation() string         { return c.blob.Conversation }
+
+// ID returns the platform call identifier.
+func (c *Call) ID() string { return c.blob.ID }
+
+// State returns a snapshot of the local voice connection state.
+func (c *Call) State() CallState { c.mu.Lock(); defer c.mu.Unlock(); return c.state }
+
+// Origin identifies who initiated the call.
+func (c *Call) Origin() CallOrigin { return c.blob.Origin }
+
+// Caller returns the originating leg, track 0.
+func (c *Call) Caller() *CallParty { return &c.caller }
+
+// Callee returns the destination leg, track 1.
+func (c *Call) Callee() *CallParty { return &c.callee }
+
+// Participant returns the remote participant address.
+func (c *Call) Participant() Address { return c.blob.Participant }
+
+// SubscriberID returns the subscriber associated with this operation.
+func (c *Call) SubscriberID() string { return c.blob.Subscriber }
+
+// Conversation returns the conversation identifier or an empty string if none was supplied.
+func (c *Call) Conversation() string { return c.blob.Conversation }
+
+// AudioConfig returns the PCM configuration negotiated for this call.
 func (c *Call) AudioConfig() CallAudioConfig { return c.blob.Audio }
 func (c *Call) String() string               { return fmt.Sprintf("Call(%q, %s)", c.ID(), c.State()) }
-func (c *Call) GoString() string             { return c.String() }
 
-// ToJSON exports bearer credentials. Hand the result to the receiving node privately.
+// GoString formats identifying metadata for Go-syntax diagnostics.
+func (c *Call) GoString() string { return c.String() }
+
+// ToJSON deliberately requires explicit serialization because the handoff contains bearer credentials. Hand the result to the receiving node privately.
 func (c *Call) ToJSON() ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != New {
+	if c.state != CallStateNew {
 		return nil, ErrCallState
 	}
 	var conversation *string
@@ -105,86 +129,90 @@ func (c *Call) ToJSON() ([]byte, error) {
 }
 
 // CallFromJSON restores a new call without opening its voice connection.
-func CallFromJSON(data []byte, audio ...CallAudioConfig) (*Call, error) {
+func CallFromJSON(data []byte, audio *CallAudioConfig) (*Call, error) {
 	var b callBlob
 	if err := json.Unmarshal(data, &b); err != nil {
 		return nil, fmt.Errorf("%w: invalid handoff JSON", ErrInvalidRequest)
 	}
-	if len(audio) > 1 {
-		return nil, ErrInvalidRequest
+	if audio != nil {
+		b.Audio = *audio
 	}
-	if len(audio) == 1 {
-		b.Audio = audio[0]
-	}
-	return newCall(b)
+	return newCall(b, slog.Default())
 }
-func (c *Call) OnCallEvent(event CallEvent, h func(Object)) {
+
+// OnCallEvent registers an asynchronous callback for the selected event.
+func (c *Call) OnCallEvent(event CallEvent, h func(CallEventData)) {
 	if h != nil {
 		c.mu.Lock()
 		c.handlers[event] = append(c.handlers[event], h)
 		c.mu.Unlock()
 	}
 }
-func (c *Call) OnHangup(h func(Object)) { c.OnCallEvent(Hangup, h) }
-func fire(handlers []func(Object), data Object) {
+
+// OnHangup registers a callback for call termination, including a closed transport.
+func (c *Call) OnHangup(h func(CallEventData)) { c.OnCallEvent(CallEventHangup, h) }
+func (c *Call) fire(event CallEvent, handlers []func(CallEventData), data Object) {
 	for _, h := range handlers {
 		// Give each callback its own top-level event object.
 		d := make(Object, len(data))
 		for k, v := range data {
 			d[k] = v
 		}
-		go invokeHandler(func() error { h(d); return nil })
+		e := CallEventData{Reason: str(d, "reason"), Code: str(d, "code"), Message: str(d, "message"), Raw: d}
+		go runHandler(c.logger, string(event), "callId", c.ID(), func() error { h(e); return nil })
 	}
 }
 func (c *Call) terminate(data Object) {
 	c.mu.Lock()
-	if c.state == Terminated {
+	if c.state == CallStateTerminated {
 		c.mu.Unlock()
 		return
 	}
-	c.state = Terminated
+	c.state = CallStateTerminated
 	v := c.voice
 	c.buffer.Reset()
 	close(c.done)
 	close(c.caller.audio)
 	close(c.callee.audio)
-	handlers := append([]func(Object){}, c.handlers[Hangup]...)
+	handlers := append([]func(CallEventData){}, c.handlers[CallEventHangup]...)
 	c.mu.Unlock()
 	if v != nil {
 		v.close()
 	}
-	fire(handlers, data)
+	c.fire(CallEventHangup, handlers, data)
 }
-func (c *Call) open(ctx context.Context, dial, cleanup bool) error {
+func (c *Call) open(ctx context.Context, command string) error {
+	dial := command == "call.dial"
+	cleanup := command == "call.close" || command == "call.disconnect"
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	c.mu.Lock()
 	switch {
-	case c.state == Terminated:
+	case c.state == CallStateTerminated:
 		c.mu.Unlock()
 		return ErrCallClosed
-	case dial && (c.blob.Origin != Agent || c.state != New):
+	case dial && (c.blob.Origin != OriginAgent || c.state != CallStateNew):
 		c.mu.Unlock()
 		return ErrCallState
-	case c.state == Opening:
+	case c.state == CallStateOpening:
 		c.mu.Unlock()
 		select {
 		case <-c.opened:
-			return c.open(ctx, false, cleanup)
+			return c.open(ctx, command)
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-c.done:
 			return ErrCallClosed
 		}
-	case c.state != New:
+	case c.state != CallStateNew:
 		c.mu.Unlock()
 		return nil
-	case c.blob.Origin == Agent && !dial && !cleanup:
+	case c.blob.Origin == OriginAgent && !dial && !cleanup:
 		c.mu.Unlock()
 		return ErrCallState
 	}
-	c.state = Opening
+	c.state = CallStateOpening
 	c.mu.Unlock()
 	h := sdkHeaders()
 	h.Set("Authorization", "Bearer "+c.blob.Token)
@@ -198,7 +226,7 @@ func (c *Call) open(ctx context.Context, dial, cleanup bool) error {
 	conn.SetReadLimit(32 << 20)
 	v.heartbeat(20*time.Second, 20*time.Second)
 	c.mu.Lock()
-	if c.state == Terminated {
+	if c.state == CallStateTerminated {
 		c.mu.Unlock()
 		v.close()
 		close(c.opened)
@@ -206,9 +234,9 @@ func (c *Call) open(ctx context.Context, dial, cleanup bool) error {
 	}
 	c.voice = v
 	if dial {
-		c.state = Ringing
+		c.state = CallStateRinging
 	} else {
-		c.state = Live
+		c.state = CallStateLive
 	}
 	close(c.opened)
 	c.mu.Unlock()
@@ -251,31 +279,31 @@ func (c *Call) readVoice(v *socket) {
 			c.mu.Unlock()
 		case "call_event":
 			switch CallEvent(str(d, "event")) {
-			case Hangup:
+			case CallEventHangup:
 				c.terminate(d)
 				return
 			case CallEventError:
 				c.mu.Lock()
-				handlers := append([]func(Object){}, c.handlers[CallEventError]...)
+				handlers := append([]func(CallEventData){}, c.handlers[CallEventError]...)
 				c.mu.Unlock()
-				fire(handlers, d)
+				c.fire(CallEventError, handlers, d)
 			}
 		case "command": // Reserved server command.
 		default:
-			slog.Debug("ignored voice frame", "type", str(f, "type"))
+			c.logger.Debug("ignored voice frame", "type", str(f, "type"))
 		}
 	}
 }
 func (c *Call) command(ctx context.Context, name string, data Object, timeout time.Duration) (CommandResult, error) {
 	cleanup := name == "call.close" || name == "call.disconnect"
-	if cleanup && c.State() == Terminated {
+	if cleanup && c.State() == CallStateTerminated {
 		return CommandResult{Success: true}, nil
 	}
-	if (name == "call.answer" || name == "call.connect") && c.Origin() == Agent && c.State() != Terminated {
+	if (name == "call.answer" || name == "call.connect") && c.Origin() == OriginAgent && c.State() != CallStateTerminated {
 		return CommandResult{}, ErrCallState
 	}
 	dial := name == "call.dial"
-	if err := c.open(ctx, dial, cleanup); err != nil {
+	if err := c.open(ctx, name); err != nil {
 		if cleanup && err == ErrCallClosed {
 			return CommandResult{Success: true}, nil
 		}
@@ -287,8 +315,8 @@ func (c *Call) command(ctx context.Context, name string, data Object, timeout ti
 			c.terminate(Object{"reason": "dial_failed"})
 		} else {
 			c.mu.Lock()
-			if c.state != Terminated {
-				c.state = Live
+			if c.state != CallStateTerminated {
+				c.state = CallStateLive
 			}
 			c.mu.Unlock()
 		}
@@ -309,7 +337,7 @@ func (c *Call) exchange(ctx context.Context, name string, data Object, timeout t
 	frame, _ := json.Marshal(Object{"type": "command", "data": d})
 	ch := make(chan CommandResult, 1)
 	c.mu.Lock()
-	if c.state == Terminated {
+	if c.state == CallStateTerminated {
 		c.mu.Unlock()
 		return CommandResult{}, ErrCallClosed
 	}
@@ -355,54 +383,72 @@ func (c *Call) exchange(ctx context.Context, name string, data Object, timeout t
 		if r.ErrorCode == "TIMEOUT" {
 			kind = ErrCallCommandTimeout
 		}
-		return r, &SDKError{Kind: kind, Code: MessageErrorCode(r.ErrorCode), Detail: r.ErrorMessage}
+		return r, &SDKError{Kind: kind, Operation: name, Code: MessageErrorCode(r.ErrorCode), Detail: r.ErrorMessage}
 	}
 	return r, nil
 }
+
+// Answer answers a claimed call and waits for the command response.
 func (c *Call) Answer(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "call.answer", nil, 10*time.Second)
 }
-func (c *Call) ring(ctx context.Context, name string, seconds []int) (CommandResult, error) {
-	n, err := ringSeconds(seconds)
+func (c *Call) ring(ctx context.Context, name string, timeout time.Duration) (CommandResult, error) {
+	n, err := ringSeconds(timeout)
 	if err != nil {
 		return CommandResult{}, err
 	}
 	return c.command(ctx, name, Object{"ringTimeSeconds": n}, time.Duration(n)*time.Second)
 }
-func ringSeconds(seconds []int) (int, error) {
-	n := 30
-	if len(seconds) > 1 {
+func ringSeconds(timeout time.Duration) (int, error) {
+	if timeout == 0 {
+		return 30, nil
+	}
+	if timeout%time.Second != 0 {
 		return 0, ErrInvalidRequest
 	}
-	if len(seconds) == 1 {
-		n = seconds[0]
-	}
+	n := int(timeout / time.Second)
 	if n < 1 || n > 120 {
 		return 0, fmt.Errorf("%w: ring time must be 1 to 120 seconds", ErrInvalidRequest)
 	}
 	return n, nil
 }
-func (c *Call) Dial(ctx context.Context, ringTimeSeconds ...int) (CommandResult, error) {
-	return c.ring(ctx, "call.dial", ringTimeSeconds)
+
+// Dial rings an agent-originated call. Timeout is a whole number of seconds from 1 to 120, or zero for 30 seconds.
+func (c *Call) Dial(ctx context.Context, timeout time.Duration) (CommandResult, error) {
+	return c.ring(ctx, "call.dial", timeout)
 }
-func (c *Call) Connect(ctx context.Context, ringTimeSeconds ...int) (CommandResult, error) {
-	return c.ring(ctx, "call.connect", ringTimeSeconds)
+
+// Connect rings the destination of a notified call. A zero timeout selects 30 seconds.
+func (c *Call) Connect(ctx context.Context, timeout time.Duration) (CommandResult, error) {
+	return c.ring(ctx, "call.connect", timeout)
 }
+
+// Whisper switches the agent to whisper mode on this call.
 func (c *Call) Whisper(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "agent.whisper", nil, 10*time.Second)
 }
+
+// Barge lets the agent speak to both parties.
 func (c *Call) Barge(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "agent.barge", nil, 10*time.Second)
 }
+
+// Spy lets the agent monitor the call.
 func (c *Call) Spy(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "agent.spy", nil, 10*time.Second)
 }
+
+// Close sends call.close and waits for its protocol result. It is safe to call after termination.
 func (c *Call) Close(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "call.close", nil, 10*time.Second)
 }
+
+// Disconnect sends call.disconnect and waits for the voice command response.
 func (c *Call) Disconnect(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "call.disconnect", nil, 10*time.Second)
 }
+
+// ClearSendAudioBuffer interrupts playback and clears locally queued audio.
 func (c *Call) ClearSendAudioBuffer(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "agent.interrupt", nil, 10*time.Second)
 }
