@@ -1,19 +1,34 @@
 # AgentDuet Go SDK
 
-A Go 1.24+ client for the AgentDuet v1.1.0b11 wire protocol. The package name is `agentduet` and its module path is `github.com/AgentDuet/agentduet-golang-sdk`. The SDK covers the session manager, HTTP session listing, per-call voice sockets, and the optional model adapter interface.
+Build agents that meet customers on the phone, WhatsApp, and DDUET. Answer and place calls, stream audio to and from your model, and continue a conversation through messages. This module provides the Go client for the AgentDuet v1.1.0b11 protocol.
 
-## Install
+## Features
 
-Use a GitHub account with read access to this private repository. In a consuming Go module, include the SDK in your private module patterns and fetch the default branch.
+- **Voice and messaging:** Handle incoming calls and WhatsApp or DDUET messages through one connector; place outbound calls and send replies from a subscriber session.
+- **Real-time audio:** Stream mono PCM in both directions with flow control. Clear queued playback when the caller interrupts.
+- **Bring your own model:** Use raw audio or implement `VoiceModel` and `ModelSession` for `VoiceAgent`. Model provider adapters are supplied by your application; none are bundled with this module.
+- **Live call controls:** Answer, dial, listen, whisper, barge, and disconnect through the call API.
+- **Reliable connections:** Heartbeats, automatic reconnect, and structured SDK errors.
+- **Flexible authentication:** API key and connector UUID, mTLS client certificates, or an application token provider.
+- **Operational tools:** Configure event routing, transfer a call between processes, handle media attachments and recordings, and list sessions.
+
+## Installation
+
+Requires Go 1.24 or newer. In your own Go module, run:
 
 ```sh
-export GOPRIVATE="${GOPRIVATE:+${GOPRIVATE},}github.com/AgentDuet/agentduet-golang-sdk"
-go get github.com/AgentDuet/agentduet-golang-sdk@main
+go get github.com/AgentDuet/agentduet-golang-sdk@latest
 ```
 
-## Answer a phone call and echo the caller
+Import path: `github.com/AgentDuet/agentduet-golang-sdk`; package name: `agentduet`. The Go module is versioned independently of the `v1.1.0b11` protocol it currently implements. For reproducible builds, pin a released Go module version in your application's `go.mod`.
 
-Use a phone number configured to route incoming TELCO calls to your connector. Set `AGENTDUET_API_KEY` and `AGENTDUET_CONNECTOR_UUID`, then save this example as `main.go` in the module where you installed the SDK. Run `go run .`, dial the number, and speak. You should hear your own voice played back until you hang up. Press Ctrl+C to stop the program.
+## Quick start: answer a call
+
+Create an API key and connector UUID at [agentduet.com](https://agentduet.com), configure an incoming phone number to route to your connector, and set `AGENTDUET_API_KEY` and `AGENTDUET_CONNECTOR_UUID` in your environment. Keep these credentials out of source control.
+
+Incoming events arrive at the connector. Each notification identifies a subscriber and a participant. Open a `Session` for the subscriber, then claim the call with `ProcessCall`. Reuse a session ID to continue an existing conversation or generate a new one with `NewSessionID`.
+
+Save this as `main.go` in your application module, run `go run .`, then call your configured number. The example echoes the caller's audio until the call ends.
 
 ```go
 package main
@@ -35,6 +50,7 @@ func main() {
 	sm, err := agentduet.NewSessionManager(agentduet.SessionManagerConfig{
 		APIKey:        os.Getenv("AGENTDUET_API_KEY"),
 		ConnectorUUID: os.Getenv("AGENTDUET_CONNECTOR_UUID"),
+		CallAudio:     agentduet.CallAudioConfig{SampleRate: 16000},
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -45,12 +61,14 @@ func main() {
 		if n.Network() != agentduet.TELCO {
 			return nil
 		}
-		err := echoCall(ctx, sm, n)
-		if err != nil && ctx.Err() == nil && !errors.Is(err, agentduet.ErrCallClosed) {
-			log.Printf("Echo call failed: %v", err)
+		if err := echoCall(ctx, sm, n); err != nil && ctx.Err() == nil && !errors.Is(err, agentduet.ErrCallClosed) {
+			log.Printf("call %s: %v", n.CallID, err)
+			return err
 		}
-		return err
+		return nil
 	})
+
+	log.Print("Waiting for calls")
 	if err := sm.RunForever(ctx); err != nil && ctx.Err() == nil {
 		log.Print(err)
 	}
@@ -74,16 +92,14 @@ func echoCall(ctx context.Context, sm *agentduet.SessionManager, n agentduet.Inc
 		return err
 	}
 
-	audio := call.Caller().AudioStream()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case pcm, ok := <-audio:
+		case pcm, ok := <-call.Caller().AudioStream():
 			if !ok {
 				return nil
 			}
-			// Skip this chunk if playback falls behind.
 			if err := call.SendAudio(ctx, pcm); err != nil && !errors.Is(err, agentduet.ErrBufferFull) {
 				return err
 			}
@@ -92,34 +108,36 @@ func echoCall(ctx context.Context, sm *agentduet.SessionManager, n agentduet.Inc
 }
 ```
 
-## Connections and errors
+`SendAudio` accepts mono signed 16-bit little-endian PCM. Configure a supported sample rate of 8000, 16000, or 24000 Hz to match your audio pipeline. `ErrBufferFull` means the bounded playback buffer is full; this example drops that chunk. Use `ClearSendAudioBuffer` to stop queued playback during an interruption.
 
-- Configure one authentication mode with `APIKey` and `ConnectorUUID`, `CertPath` and `KeyPath`, or a `TokenProvider`. The SDK calls the provider before each connection attempt and authenticated HTTP request. A provider failure stops the reconnect loop and is available through `FatalError()`.
-- `Connect(ctx)` waits for the setup handshake. `Start(ctx)` opens the delivery gate and returns. `RunForever(ctx)` opens the gate and waits for shutdown or a terminal error. Use `Disconnect()` to stop a manager started with `Start`. Established calls have their own sockets.
-- Use `errors.Is` for SDK errors such as `ErrNotSubscribed` and `ErrQuotaExceeded`. Use `errors.As` with `*agentduet.SDKError` for the wire code, structured detail, HTTP status, and retry delay. Messaging, handover, and function answers return server refusals in the result's `Success`, `ErrorCode`, and `ErrorContent` fields.
-- Times received from the server are Unix milliseconds. Local timeouts and retry delays use `time.Duration`. An empty optional ID means the server supplied no value. Use a context deadline to shorten an operation's default wait.
+## Choose a flow
 
-## Calls and media
+- **Messages:** Register `OnIncomingMessage` on the manager. Open a session using `IncomingMessage.SessionID` (or a new ID) and `SubscriberID`, then call `Session.SendMessage` with `SendWAMessage` or `DduetText`/`DduetCompose`. Inspect `SendMessageResult.Success` and `ErrorCode`: a server refusal can return a result without a Go error.
+- **Outbound calls:** Open a session, call `Session.MakeCall` with an address such as `agentduet.Telco("+15551234567")`, then call `Call.Dial`. A successful dial response means the destination answered.
+- **Model integration:** Implement `VoiceModel.Open` and the `ModelSession` methods, then pass the model to `VoiceAgent.Serve` for inbound calls. `VoiceAgent.Dial` handles one outbound call on a dedicated manager; `PlaceCall` schedules one on an active serving manager. The model session emits `AudioOut`, `Interrupted`, `ToolCall`, `TranscriptDelta`, and `Usage` events.
+- **Routing:** Use `SessionManager.SetupTriggerConditions` to select the calls and messages delivered to the connector. A sent configuration replaces the connector's current routing configuration, so include all desired conditions.
+- **Media and recordings:** Use `Session.UploadMedia` and `DownloadMediaAll` for DDUET attachments. Register `OnCallRecording` to process recordings. By default, a successful handler return acknowledges and deletes the recording; pass `false` for manual acknowledgement and call `AckCallRecordings` after durable storage.
 
-`Session.ProcessCall` claims a notification. Use `Answer` for either incoming or subscriber-originated notifications. For a new outbound call, use `Session.MakeCall` followed by `Call.Dial`. A successful dial response means the destination answered. `Call.Conversation()` gives the conversation returned by the server or supplied by the application. A DDUET call that needs a conversation waits up to 45 seconds for creation.
+## Connections, errors, and security
 
-`Call.SendAudio` accepts mono signed 16-bit little-endian PCM. It copies the samples into a bounded buffer and returns `ErrBufferFull` on backpressure. The sender frames and drains that buffer as the server grants credit. Read the caller and callee separately through `AudioStream()`. Use `ClearSendAudioBuffer` to flush local and server playback. A new call can be handed to another process with `ToJSON` and `CallFromJSON`. The handoff contains the voice bearer token and needs confidential transport.
+Configure exactly one authentication mode in `SessionManagerConfig`: API key plus connector UUID, certificate plus key paths for mTLS, or `TokenProvider`. A provider is called before each connection attempt and authenticated HTTP request. Keep tokens and certificates private.
 
-`Session.DownloadMediaAll` takes the attachments from `IncomingMessage.Dduet().Attachments()` and returns results in input order. `Session.UploadMedia` returns an `UploadedMedia` that can be attached to a message with `DduetCompose`.
+`Connect(ctx)` waits for setup; `Start(ctx)` starts delivery and returns; `RunForever(ctx)` starts delivery and waits for shutdown or a terminal error. Call `Disconnect()` when stopping a manager started with `Start`. Use `FatalError()` to inspect a terminal reconnect failure.
 
-## Functions, recordings, and model adapters
+Use `errors.Is` for SDK errors and `errors.As` with `*agentduet.SDKError` to inspect a wire code, detail, HTTP status, or retry delay. Server times are Unix milliseconds; local timeouts use `time.Duration`. Use context deadlines to limit waits.
 
-- Register DDUET functions with `OnFunctionCall`. Claim a function with `Session.ProcessFunctionCall` before performing its work, then call `Session.SendFunctionResult`. Use `IncomingFunctionCall.Reject` to decline it without opening a session.
-- Register a recording handler with `OnCallRecording`. By default, a successful handler return acknowledges and deletes that recording. Pass `false` for manual acknowledgement, then call `AckCallRecordings` after the application has stored the file. Listing and downloading alone preserve the recording.
-- Implement `VoiceModel` and `ModelSession` to connect a voice model. `VoiceAgent.Serve` handles inbound calls. `VoiceAgent.PlaceCall` schedules an outbound call on the serving connection. `VoiceAgent.Dial` runs one outbound call on a dedicated manager.
+`Call.ToJSON` and `CallFromJSON` support moving a call to another process. The serialized value includes a voice bearer token: transfer and store it only through confidential channels, and do not log it.
 
-## Verify
+## Documentation and support
+
+- [Go package reference](https://pkg.go.dev/github.com/AgentDuet/agentduet-golang-sdk) (available after the public module is indexed)
+- [AgentDuet documentation](https://docs.agentduet.com/)
+- [Report an issue](https://github.com/AgentDuet/agentduet-golang-sdk/issues)
+
+To run the local protocol tests:
 
 ```sh
-go test -race ./...
-go vet ./...
+go test ./...
 ```
 
-The tests use local WebSocket and HTTP servers. They exercise the actual frames without an AgentDuet account.
-
-Run `go test -tags wiretiming -run 'TestSlowDDUET|TestLateVoice' ./...` to exercise the v1.1.0b11 deadlines with real 32-second response delays.
+The tests use local WebSocket and HTTP servers and do not require an AgentDuet account.
