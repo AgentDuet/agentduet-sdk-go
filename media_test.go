@@ -51,7 +51,7 @@ func TestMintWavesAndUpload(t *testing.T) {
 	f := newFixture(t, extra, SessionManagerConfig{})
 	p := f.connect(t)
 	s := f.session(t, p)
-	inputs := []MediaUid{
+	inputs := []MediaUID{
 		DduetMediaAttachment{MediaUID: "a", SessionUID: "one", Size: 4},
 		DduetMediaAttachment{MediaUID: "b", SessionUID: "two", Size: 3},
 		DduetMediaAttachment{MediaUID: "c", SessionUID: "one", Size: 2},
@@ -103,7 +103,7 @@ func TestMintWavesAndUpload(t *testing.T) {
 		t.Fatal(e)
 	}
 	upload := async(func() (UploadedMedia, error) {
-		return s.UploadMedia(f.ctx, UploadDduetMedia{BaseUploadMedia{[]byte("image"), "pic.png", "image/png"}})
+		return s.UploadMedia(f.ctx, UploadDduetMedia{MediaFile{[]byte("image"), "pic.png", "image/png"}})
 	})
 	r := p.read(t, "dduet.media.upload")
 	if len(r) != 3 || !reflect.DeepEqual(r["data"], Object{"baUid": "ba"}) {
@@ -134,7 +134,7 @@ func TestRecordingSweepRetriesOnlyAcknowledgement(t *testing.T) {
 			return errors.New("storage offline")
 		}
 		return nil
-	}); err != nil {
+	}, RecordingOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	list := p.read(t, "call.recordings.list")
@@ -183,7 +183,7 @@ func TestRecordingManualAckAndDownload(t *testing.T) {
 	f := newFixture(t, extra, SessionManagerConfig{})
 	p := f.connect(t)
 	handled := make(chan struct{}, 1)
-	if err := f.sm.OnCallRecording(func(context.Context, CallRecording) error { handled <- struct{}{}; return nil }, false); err != nil {
+	if err := f.sm.OnCallRecording(func(context.Context, CallRecording) error { handled <- struct{}{}; return nil }, RecordingOptions{ManualAck: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.sm.Start(f.ctx); err != nil {
@@ -224,7 +224,7 @@ func TestAttachmentMetadata(t *testing.T) {
 		t.Fatal(a)
 	}
 	invalid := strings.Repeat("🙂", 501)
-	if _, err := NewTriggerConditionsBuilder().CallFallback(Drop).DropMessage(invalid).Build(); err == nil {
+	if err := (TriggerConditions{CallFallback: FallbackDrop, DropMessage: &invalid}).Validate(); err == nil {
 		t.Fatal("message too long")
 	}
 }

@@ -18,45 +18,60 @@ import (
 	"time"
 )
 
+// MaxMediaUIDs limits the number of attachments in a download batch.
 const MaxMediaUIDs = 100
 
-// MediaUid describes the channel routing used to mint a batch of download credentials.
+// MediaUID describes the channel routing used to mint a batch of download credentials.
 // WireData contains the group's routing fields. The SDK adds mediaUids for the wave.
-type MediaUid interface {
+type MediaUID interface {
 	UID() string
 	WireType() string
 	Validate() error
 	WireData(subscriberID string) Object
 	SizeBytes() int64
 }
+
+// DduetMediaAttachment contains metadata and routing information for a received attachment.
 type DduetMediaAttachment struct {
 	MediaUID, SessionUID, BAUID, Filename, MimeType string
-	Size, Width, Height, DurationMs                 int64
+	Size, Width, Height                             int64
+	Duration                                        time.Duration
 	ThumbnailMediaUID, Blurhash                     string
 	Raw                                             Object
 }
 
-func (a DduetMediaAttachment) UID() string      { return a.MediaUID }
-func (a DduetMediaAttachment) WireType() string { return "dduet.media.urls" }
+// UID identifies the attachment when minting download credentials.
+func (a DduetMediaAttachment) UID() string { return a.MediaUID }
+
+// WireType returns the protocol operation for minting transfer credentials.
+func (DduetMediaAttachment) WireType() string { return "dduet.media.urls" }
+
+// Validate checks the attachment's identifiers and declared size.
 func (a DduetMediaAttachment) Validate() error {
 	if optional(a.MediaUID) == "" || optional(a.SessionUID) == "" || a.Size < 0 {
 		return fmt.Errorf("%w: invalid media attachment", ErrInvalidRequest)
 	}
 	return nil
 }
+
+// WireData supplies channel-specific fields for the request.
 func (a DduetMediaAttachment) WireData(sub string) Object {
 	return Object{"baUid": sub, "sessionUid": a.SessionUID}
 }
+
+// SizeBytes returns the file size in bytes.
 func (a DduetMediaAttachment) SizeBytes() int64 { return a.Size }
-func (m DduetMessage) Attachments() []MediaUid {
-	var out []MediaUid
+
+// Attachments collects downloadable attachments from all message parts.
+func (m DduetMessage) Attachments() []MediaUID {
+	var out []MediaUID
 	for _, p := range m.Parts() {
 		node := object(p[str(p, "type")])
 		for _, a := range objects(node["attachments"]) {
 			out = append(out, DduetMediaAttachment{
 				MediaUID: str(a, "mediaUid"), SessionUID: m.SessionUID, BAUID: m.BAUID,
 				Filename: str(a, "filename"), MimeType: str(a, "mimeType"), Size: mediaInt(a["size"]),
-				Width: integer(a["width"]), Height: integer(a["height"]), DurationMs: mediaInt(a["durationMs"]),
+				Width: integer(a["width"]), Height: integer(a["height"]), Duration: wireDuration(mediaInt(a["durationMs"])),
 				ThumbnailMediaUID: str(a, "thumbnailMediaUid"), Blurhash: str(a, "blurhash"), Raw: a,
 			})
 		}
@@ -73,14 +88,17 @@ func mediaInt(v any) int64 {
 	return integer(v)
 }
 
+// DownloadedMedia holds the bytes or error for one requested attachment.
 type DownloadedMedia struct {
-	Attachment MediaUid
+	Attachment MediaUID
 	Data       []byte
 	Error      error
 }
 
+// OK reports whether this attachment downloaded successfully.
 func (d DownloadedMedia) OK() bool { return d.Error == nil }
 
+// DownloadMediaOptions bounds actual batch bytes and concurrent transfers. Zero selects 64 MiB and four workers.
 type DownloadMediaOptions struct {
 	MaxTotalBytes int64
 	Concurrency   int
@@ -91,20 +109,19 @@ type mediaGroup struct {
 	indices []int
 }
 
-func (s *Session) DownloadMedia(ctx context.Context, a MediaUid) ([]byte, error) {
-	batch, err := s.DownloadMediaAll(ctx, []MediaUid{a}, DownloadMediaOptions{MaxTotalBytes: 1<<63 - 1, Concurrency: 1})
+// DownloadMedia downloads one attachment with a 64 MiB in-memory limit.
+func (s *Session) DownloadMedia(ctx context.Context, a MediaUID) ([]byte, error) {
+	batch, err := s.DownloadMediaAll(ctx, []MediaUID{a}, DownloadMediaOptions{Concurrency: 1})
 	if err != nil {
 		return nil, err
 	}
 	return batch[0].Data, batch[0].Error
 }
-func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUid, options ...DownloadMediaOptions) ([]DownloadedMedia, error) {
-	if len(options) > 1 || len(attachments) < 1 || len(attachments) > MaxMediaUIDs {
+
+// DownloadMediaAll downloads in bounded waves, preserving input order and reporting per-item errors.
+func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUID, o DownloadMediaOptions) ([]DownloadedMedia, error) {
+	if len(attachments) < 1 || len(attachments) > MaxMediaUIDs {
 		return nil, ErrInvalidRequest
-	}
-	var o DownloadMediaOptions
-	if len(options) == 1 {
-		o = options[0]
 	}
 	if o.Concurrency == 0 {
 		o.Concurrency = 4
@@ -115,6 +132,7 @@ func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUid, 
 	if o.Concurrency < 1 || o.MaxTotalBytes < 0 {
 		return nil, ErrInvalidRequest
 	}
+	budget := mediaBudget{remaining: o.MaxTotalBytes}
 	remaining := o.MaxTotalBytes
 	out := make([]DownloadedMedia, len(attachments))
 	groups := make(map[string]*mediaGroup)
@@ -170,7 +188,7 @@ func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUid, 
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					out[idx].Data, out[idx].Error = fetchCredential(ctx, str(entry, "downloadUrl"), str(entry, "token"), false)
+					out[idx].Data, out[idx].Error = budget.download(ctx, entry)
 				}()
 			}
 			wg.Wait()
@@ -223,23 +241,21 @@ func transferError(resp *http.Response, kind error) *SDKError {
 	}
 	return e
 }
-func fetchCredential(ctx context.Context, endpoint, token string, recording bool) ([]byte, error) {
+func openDownload(ctx context.Context, endpoint, token string, kind error) (io.ReadCloser, error) {
 	req, err := credentialRequest(ctx, "GET", endpoint, token, nil)
 	if err != nil {
 		return nil, err
 	}
-	if !recording {
+	if kind == ErrMediaDownload {
 		req.Header.Set("Accept", "application/json")
 	}
 	resp, err := transferClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrTransport, err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		kind := ErrMediaDownload
-		if recording {
-			kind = ErrRecordingDownload
+		defer resp.Body.Close()
+		if kind == ErrRecordingDownload {
 			if resp.StatusCode == 404 {
 				kind = ErrRecordingNotFound
 			}
@@ -253,25 +269,64 @@ func fetchCredential(ctx context.Context, endpoint, token string, recording bool
 		}
 		return nil, transferError(resp, kind)
 	}
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrTransport, err)
-	}
-	return b, nil
+	return resp.Body, nil
 }
 
-type BaseUploadMedia struct {
+// Concurrent downloads reserve bytes before growing their individual buffers.
+type mediaBudget struct {
+	mu        sync.Mutex
+	remaining int64
+}
+type mediaBuffer struct {
+	buf    bytes.Buffer
+	budget *mediaBudget
+}
+
+func (b *mediaBuffer) Write(p []byte) (int, error) {
+	b.budget.mu.Lock()
+	defer b.budget.mu.Unlock()
+	if int64(len(p)) > b.budget.remaining {
+		return 0, fmt.Errorf("%w: downloaded media exceeds batch limit", ErrMediaDownload)
+	}
+	n, err := b.buf.Write(p)
+	b.budget.remaining -= int64(n)
+	return n, err
+}
+func (b *mediaBudget) download(ctx context.Context, entry Object) ([]byte, error) {
+	body, err := openDownload(ctx, str(entry, "downloadUrl"), str(entry, "token"), ErrMediaDownload)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	dst := mediaBuffer{budget: b}
+	if _, err := io.Copy(&dst, body); err != nil {
+		b.mu.Lock()
+		b.remaining += int64(dst.buf.Len())
+		b.mu.Unlock()
+		return nil, err
+	}
+	return dst.buf.Bytes(), nil
+}
+
+// MediaFile holds the bytes, filename and MIME type for upload.
+type MediaFile struct {
 	Data               []byte
 	Filename, MimeType string
 }
 
-func (m BaseUploadMedia) SizeBytes() int { return len(m.Data) }
+// SizeBytes returns the file size in bytes.
+func (m MediaFile) SizeBytes() int { return len(m.Data) }
 
-type UploadDduetMedia struct{ BaseUploadMedia }
+// UploadDduetMedia requests a DDUET upload credential for the embedded file.
+type UploadDduetMedia struct{ MediaFile }
 
-func (UploadDduetMedia) WireType() string           { return "dduet.media.upload" }
+// WireType returns the protocol operation for minting transfer credentials.
+func (UploadDduetMedia) WireType() string { return "dduet.media.upload" }
+
+// WireData supplies channel-specific fields for the request.
 func (UploadDduetMedia) WireData(sub string) Object { return Object{"baUid": sub} }
 
+// UploadedMedia identifies a completed upload that can be attached to a DDUET message.
 type UploadedMedia struct {
 	MediaUID, Filename, MimeType string
 	Size                         int64
@@ -285,7 +340,11 @@ func mediaKind(contentType string) string {
 	}
 	return "document"
 }
+
+// DefaultKind maps the MIME type to a DDUET media kind.
 func (m UploadedMedia) DefaultKind() string { return mediaKind(m.MimeType) }
+
+// AsPart builds a DDUET attachment part with an optional caption.
 func (m UploadedMedia) AsPart(kind, caption string) Object {
 	if kind == "" {
 		kind = m.DefaultKind()
@@ -299,13 +358,15 @@ func (m UploadedMedia) AsPart(kind, caption string) Object {
 
 // UploadMediaRequest describes a file and the mint operation for its channel.
 type UploadMediaRequest interface {
-	File() BaseUploadMedia
+	File() MediaFile
 	WireType() string
 	WireData(subscriberID string) Object
 }
 
-func (m BaseUploadMedia) File() BaseUploadMedia { return m }
+// File supplies the embedded file to the upload operation.
+func (m MediaFile) File() MediaFile { return m }
 
+// UploadMedia mints a scoped credential and uploads a multipart file.
 func (s *Session) UploadMedia(ctx context.Context, media UploadMediaRequest) (UploadedMedia, error) {
 	var out UploadedMedia
 	if absent(media) || media.WireType() == "" {

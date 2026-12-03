@@ -6,8 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -63,6 +62,7 @@ func (l *smLink) request(ctx context.Context, f Object, timeout time.Duration) (
 	}
 	if ok, _ := r["ok"].(bool); !ok {
 		e := serverError(str(r, "errorCode"), r["errorContent"])
+		e.Operation = str(f, "type")
 		e.SessionID = str(f, "sessionId")
 		return nil, e
 	}
@@ -79,6 +79,7 @@ type managerRun struct {
 	errorAtEnd error
 }
 
+// SessionManager owns connector authentication, reconnection and incoming event delivery.
 type SessionManager struct {
 	config      SessionManagerConfig
 	httpClient  *http.Client
@@ -93,8 +94,9 @@ type SessionManager struct {
 	recordings  recordingState
 }
 
+// NewSessionManager validates config and prepares a manager. Connect, Start or Run opens the connection.
 func NewSessionManager(config SessionManagerConfig) (*SessionManager, error) {
-	c, err := config.Create()
+	c, err := config.normalized()
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +121,8 @@ func NewSessionManager(config SessionManagerConfig) (*SessionManager, error) {
 	}
 	return &SessionManager{config: c, dialer: d, httpClient: client}, nil
 }
+
+// ID returns the current manager connection ID, or an empty string while disconnected.
 func (sm *SessionManager) ID() string {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -127,6 +131,8 @@ func (sm *SessionManager) ID() string {
 	}
 	return ""
 }
+
+// FatalError returns the error that stopped reconnection, if any.
 func (sm *SessionManager) FatalError() error { sm.mu.Lock(); defer sm.mu.Unlock(); return sm.fatal }
 func (sm *SessionManager) openLink(ctx context.Context) (*smLink, error) {
 	h, err := sm.config.headers(ctx)
@@ -162,10 +168,18 @@ func (sm *SessionManager) openLink(ctx context.Context) (*smLink, error) {
 			s.heartbeat(15*time.Second, 5*time.Second)
 			return &smLink{socket: s, id: str(f, "smWsId"), pending: make(map[string]chan Object)}, nil
 		}
-		slog.Debug("ignored frame during setup", "type", str(f, "type"))
+		sm.config.Logger.Debug("ignored frame during setup", "type", str(f, "type"))
 	}
 }
-func (sm *SessionManager) begin(retryFirst bool) (*managerRun, bool) {
+
+type initialFailureMode uint8
+
+const (
+	failOnFirstError initialFailureMode = iota
+	retryOnFirstError
+)
+
+func (sm *SessionManager) begin(mode initialFailureMode) (*managerRun, bool) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if sm.run != nil {
@@ -178,20 +192,20 @@ func (sm *SessionManager) begin(retryFirst bool) (*managerRun, bool) {
 	}
 	sm.run = r
 	sm.fatal = nil
-	go r.handleMessages()
-	go sm.supervise(r, retryFirst)
+	go sm.handleMessages(r)
+	go sm.supervise(r, mode)
 	return r, true
 }
-func (sm *SessionManager) supervise(r *managerRun, retryFirst bool) {
+func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 	first := true
 	defer func() {
 		r.cancel()
 		sm.mu.Lock()
-		sm.run = nil
 		sm.started = false
 		sm.delivery.gate = nil
 
 		close(r.done)
+		sm.retireRunLocked(r)
 		sm.mu.Unlock()
 	}()
 	delay := time.Second
@@ -201,7 +215,7 @@ func (sm *SessionManager) supervise(r *managerRun, retryFirst bool) {
 			if r.ctx.Err() != nil {
 				return
 			}
-			if errors.Is(err, ErrTokenProvider) || (first && !retryFirst) {
+			if errors.Is(err, ErrTokenProvider) || (first && mode == failOnFirstError) {
 				sm.mu.Lock()
 
 				r.errorAtEnd = err
@@ -273,7 +287,7 @@ func (sm *SessionManager) receive(r *managerRun, l *smLink) {
 		case "call.recordings.available":
 			sm.triggerRecordings()
 		default:
-			slog.Debug("ignored session manager frame", "type", str(f, "type"))
+			sm.config.Logger.Debug("ignored session manager frame", "type", str(f, "type"))
 		}
 	}
 }
@@ -281,7 +295,7 @@ func (sm *SessionManager) connect(ctx context.Context) (*managerRun, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	r, owner := sm.begin(false)
+	r, owner := sm.begin(failOnFirstError)
 	for {
 		sm.mu.Lock()
 		if sm.run != r || r.ctx.Err() != nil {
@@ -308,12 +322,14 @@ func (sm *SessionManager) connect(ctx context.Context) (*managerRun, error) {
 			return nil, ErrTransport
 		case <-ctx.Done():
 			if owner {
-				sm.stop(r)
+				sm.stop(ctx, r)
 			}
 			return nil, ctx.Err()
 		}
 	}
 }
+
+// Connect waits for the initial handshake while buffering incoming notifications.
 func (sm *SessionManager) Connect(ctx context.Context) error {
 	_, err := sm.connect(ctx)
 	return err
@@ -327,24 +343,26 @@ func (sm *SessionManager) Start(ctx context.Context) error {
 	}
 	return err
 }
-func (sm *SessionManager) RunForever(ctx context.Context) error {
+
+// Run starts delivery and reconnects until shutdown, a terminal error or context cancellation.
+func (sm *SessionManager) Run(ctx context.Context) error {
 	if err := sm.FatalError(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r, _ := sm.begin(true)
+	r, _ := sm.begin(retryOnFirstError)
 	sm.startDelivery(r)
 	select {
 	case <-ctx.Done():
-		sm.stop(r)
+		sm.stop(ctx, r)
 		return ctx.Err()
 	case <-r.done:
 		return r.errorAtEnd
 	}
 }
-func (sm *SessionManager) stop(r *managerRun) {
+func (sm *SessionManager) stop(ctx context.Context, r *managerRun) {
 	sm.mu.Lock()
 	if sm.run != r {
 		sm.mu.Unlock()
@@ -354,27 +372,75 @@ func (sm *SessionManager) stop(r *managerRun) {
 	l := sm.link
 	sm.mu.Unlock()
 	if l != nil {
-		_ = l.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		deadline := time.Now().Add(time.Second)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		if ctx.Err() == nil {
+			_ = l.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+		}
 		l.close()
 	}
 }
 
-// Disconnect closes the session manager and cancels its handler contexts. A function
-// handler may pass its own context to finish its local work after disconnecting.
-func (sm *SessionManager) Disconnect(caller ...context.Context) {
+func (sm *SessionManager) retireRunLocked(r *managerRun) {
+	if sm.run == r && len(r.active) == 0 {
+		select {
+		case <-r.done:
+			sm.run = nil
+		default:
+		}
+	}
+}
+
+// Close stops the manager and waits for active function handlers.
+// From a function handler use Shutdown with the handler context.
+func (sm *SessionManager) Close() error { return sm.Shutdown(context.Background()) }
+
+// Shutdown stops delivery and waits for handlers up to ctx's deadline. Passing the
+// function handler context lets that handler complete its own shutdown work.
+func (sm *SessionManager) Shutdown(ctx context.Context) error {
 	sm.mu.Lock()
 	r := sm.run
-	if len(caller) > 0 && caller[0] != nil && r != nil {
-		if fn, ok := caller[0].Value(functionContextKey{}).(*IncomingFunctionCall); ok && r.active[fn.ID] == fn {
-			fn.finishAfterShutdown = true
+	if r == nil {
+		sm.mu.Unlock()
+		sm.httpClient.CloseIdleConnections()
+		return nil
+	}
+	self, _ := ctx.Value(functionContextKey{}).(*IncomingFunctionCall)
+	inside := self != nil && r.active[self.ID] == self
+	if inside && !self.finishAfterShutdown {
+		self.finishAfterShutdown = true
+		close(self.disconnecting)
+	}
+	r.cancel()
+	handlers := make([]*IncomingFunctionCall, 0, len(r.active))
+	for _, fn := range r.active {
+		if fn != self {
+			handlers = append(handlers, fn)
 		}
 	}
 	sm.mu.Unlock()
-	if r != nil {
-		sm.stop(r)
-		<-r.done
+	sm.stop(ctx, r)
+	defer sm.httpClient.CloseIdleConnections()
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	sm.httpClient.CloseIdleConnections()
+	for _, fn := range handlers {
+		var nested <-chan struct{}
+		if inside {
+			nested = fn.disconnecting
+		}
+		select {
+		case <-fn.done:
+		case <-nested:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // SetNextReconnectWindow selects the upper bound for one full-jitter wait.
@@ -399,8 +465,10 @@ func (sm *SessionManager) request(ctx context.Context, f Object, t time.Duration
 	}
 	return l.request(ctx, f, t)
 }
+
+// SetupTriggerConditions replaces the connector's routing configuration.
 func (sm *SessionManager) SetupTriggerConditions(ctx context.Context, c TriggerConditions) error {
-	d, err := c.ToFrameData()
+	d, err := c.frameData()
 	if err != nil {
 		return err
 	}
@@ -439,6 +507,7 @@ func (sm *SessionManager) ListSessions(ctx context.Context, subscriberID string,
 	err = dec.Decode(&body)
 	if resp.StatusCode/100 != 2 {
 		e := serverError(str(body, "code"), str(body, "message"))
+		e.Operation = "list sessions"
 		e.StatusCode = resp.StatusCode
 		return nil, e
 	}
@@ -448,7 +517,7 @@ func (sm *SessionManager) ListSessions(ctx context.Context, subscriberID string,
 	items := objects(body["items"])
 	out := make([]SessionInfo, 0, len(items))
 	for _, item := range items {
-		out = append(out, SessionInfoFromDict(item))
+		out = append(out, sessionInfoFromWire(item))
 	}
 	return out, nil
 }

@@ -3,13 +3,17 @@ package agentduet
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"time"
 )
 
+// MessageErrorCode is the platform's machine-readable refusal code.
 type MessageErrorCode string
 
+// Platform response codes used by structured SDK errors.
 const (
-	Unknown                    MessageErrorCode = "UNKNOWN"
+	CodeUnknown                MessageErrorCode = "UNKNOWN"
 	CodeQuotaExceeded          MessageErrorCode = "QUOTA_EXCEEDED"
 	CodeChannelNotConfigured   MessageErrorCode = "CHANNEL_NOT_CONFIGURED"
 	CodeSessionBusy            MessageErrorCode = "SESSION_BUSY"
@@ -39,39 +43,39 @@ const (
 // Errors support errors.Is across the SDK hierarchy and errors.As for response details.
 var (
 	ErrAgentDuet            = errors.New("agentduet")
-	ErrTransport            = fmt.Errorf("%w: Transport", ErrAgentDuet)
-	ErrRequestTimeout       = fmt.Errorf("%w: RequestTimeout", ErrAgentDuet)
-	ErrAuthentication       = fmt.Errorf("%w: Authentication", ErrAgentDuet)
-	ErrCall                 = fmt.Errorf("%w: Call", ErrAgentDuet)
-	ErrMessage              = fmt.Errorf("%w: Message", ErrAgentDuet)
-	ErrSession              = fmt.Errorf("%w: Session", ErrAgentDuet)
-	ErrMediaDownload        = fmt.Errorf("%w: MediaDownload", ErrAgentDuet)
-	ErrMediaUpload          = fmt.Errorf("%w: MediaUpload", ErrAgentDuet)
-	ErrMediaTooLarge        = fmt.Errorf("%w: MediaTooLarge", ErrAgentDuet)
-	ErrRecordingDownload    = fmt.Errorf("%w: RecordingDownload", ErrAgentDuet)
-	ErrBufferFull           = fmt.Errorf("%w: BufferFull", ErrAgentDuet)
-	ErrCallNotFound         = fmt.Errorf("%w: CallNotFound", ErrAgentDuet)
-	ErrChannelNotConfigured = fmt.Errorf("%w: ChannelNotConfigured", ErrAgentDuet)
-	ErrQuotaExceeded        = fmt.Errorf("%w: QuotaExceeded", ErrAgentDuet)
-	ErrOutboundOverflow     = fmt.Errorf("%w: OutboundOverflow", ErrAgentDuet)
-	ErrForbidden            = fmt.Errorf("%w: Forbidden", ErrAgentDuet)
-	ErrInvalidRequest       = fmt.Errorf("%w: InvalidRequest", ErrAgentDuet)
-	ErrAmbiguousBA          = fmt.Errorf("%w: AmbiguousBA", ErrAgentDuet)
-	ErrRemote               = fmt.Errorf("%w: Remote", ErrAgentDuet)
-	ErrRecordingNotFound    = fmt.Errorf("%w: RecordingNotFound", ErrAgentDuet)
-	ErrFunctionCallNotFound = fmt.Errorf("%w: FunctionCallNotFound", ErrAgentDuet)
-	ErrTokenProvider        = fmt.Errorf("%w: TokenProvider", ErrAuthentication)
-	ErrCallClosed           = fmt.Errorf("%w: CallClosed", ErrCall)
-	ErrCallState            = fmt.Errorf("%w: CallState", ErrCall)
-	ErrCallCommand          = fmt.Errorf("%w: CallCommand", ErrCall)
-	ErrCallCommandTimeout   = fmt.Errorf("%w: CallCommandTimeout", ErrCall)
-	ErrCallInProgress       = fmt.Errorf("%w: CallInProgress", ErrCall)
-	ErrNotSubscribed        = fmt.Errorf("%w: NotSubscribed", ErrCall)
-	ErrSessionNotFound      = fmt.Errorf("%w: SessionNotFound", ErrSession)
-	ErrSessionAlreadyExists = fmt.Errorf("%w: SessionAlreadyExists", ErrSession)
-	ErrSubscriberMismatch   = fmt.Errorf("%w: SubscriberMismatch", ErrSession)
-	ErrParticipantsFull     = fmt.Errorf("%w: ParticipantsFull", ErrSession)
-	ErrMediaNotFound        = fmt.Errorf("%w: MediaNotFound", ErrMediaDownload)
+	ErrTransport            = fmt.Errorf("%w: transport", ErrAgentDuet)
+	ErrRequestTimeout       = fmt.Errorf("%w: request timeout", ErrAgentDuet)
+	ErrAuthentication       = fmt.Errorf("%w: authentication", ErrAgentDuet)
+	ErrCall                 = fmt.Errorf("%w: call", ErrAgentDuet)
+	ErrMessage              = fmt.Errorf("%w: message", ErrAgentDuet)
+	ErrSession              = fmt.Errorf("%w: session", ErrAgentDuet)
+	ErrMediaDownload        = fmt.Errorf("%w: media download", ErrAgentDuet)
+	ErrMediaUpload          = fmt.Errorf("%w: media upload", ErrAgentDuet)
+	ErrMediaTooLarge        = fmt.Errorf("%w: media too large", ErrAgentDuet)
+	ErrRecordingDownload    = fmt.Errorf("%w: recording download", ErrAgentDuet)
+	ErrBufferFull           = fmt.Errorf("%w: buffer full", ErrAgentDuet)
+	ErrCallNotFound         = fmt.Errorf("%w: call not found", ErrAgentDuet)
+	ErrChannelNotConfigured = fmt.Errorf("%w: channel not configured", ErrAgentDuet)
+	ErrQuotaExceeded        = fmt.Errorf("%w: quota exceeded", ErrAgentDuet)
+	ErrOutboundOverflow     = fmt.Errorf("%w: outbound overflow", ErrAgentDuet)
+	ErrForbidden            = fmt.Errorf("%w: forbidden", ErrAgentDuet)
+	ErrInvalidRequest       = fmt.Errorf("%w: invalid request", ErrAgentDuet)
+	ErrAmbiguousBA          = fmt.Errorf("%w: ambiguous ba", ErrAgentDuet)
+	ErrRemote               = fmt.Errorf("%w: remote", ErrAgentDuet)
+	ErrRecordingNotFound    = fmt.Errorf("%w: recording not found", ErrAgentDuet)
+	ErrFunctionCallNotFound = fmt.Errorf("%w: function call not found", ErrAgentDuet)
+	ErrTokenProvider        = fmt.Errorf("%w: token provider", ErrAuthentication)
+	ErrCallClosed           = fmt.Errorf("%w: call closed", ErrCall)
+	ErrCallState            = fmt.Errorf("%w: call state", ErrCall)
+	ErrCallCommand          = fmt.Errorf("%w: call command", ErrCall)
+	ErrCallCommandTimeout   = fmt.Errorf("%w: call command timeout", ErrCall)
+	ErrCallInProgress       = fmt.Errorf("%w: call in progress", ErrCall)
+	ErrNotSubscribed        = fmt.Errorf("%w: not subscribed", ErrCall)
+	ErrSessionNotFound      = fmt.Errorf("%w: session not found", ErrSession)
+	ErrSessionAlreadyExists = fmt.Errorf("%w: session already exists", ErrSession)
+	ErrSubscriberMismatch   = fmt.Errorf("%w: subscriber mismatch", ErrSession)
+	ErrParticipantsFull     = fmt.Errorf("%w: participants full", ErrSession)
+	ErrMediaNotFound        = fmt.Errorf("%w: media not found", ErrMediaDownload)
 )
 var wireKinds = map[MessageErrorCode]error{
 	CodeQuotaExceeded:          ErrQuotaExceeded,
@@ -102,6 +106,7 @@ var wireKinds = map[MessageErrorCode]error{
 
 // SDKError retains a server code, structured detail and HTTP metadata when available.
 type SDKError struct {
+	Operation  string
 	Kind       error
 	Code       MessageErrorCode
 	Detail     any
@@ -111,10 +116,29 @@ type SDKError struct {
 }
 
 func (e *SDKError) Error() string {
-	if e.Code != "" {
-		return fmt.Sprintf("[%s] %v", e.Code, e.Detail)
+	parts := []string{"agentduet"}
+	if e.Operation != "" {
+		parts = append(parts, e.Operation)
 	}
-	return fmt.Sprintf("%v: %v", e.Kind, e.Detail)
+	if e.StatusCode != 0 {
+		parts = append(parts, fmt.Sprintf("HTTP %d", e.StatusCode))
+	}
+	if e.Code != "" {
+		parts = append(parts, "["+string(e.Code)+"]")
+	} else if len(parts) == 1 && e.Kind != nil {
+		parts[0] = e.Kind.Error()
+	}
+	if !absent(e.Detail) {
+		v := reflect.ValueOf(e.Detail)
+		switch v.Kind() {
+		case reflect.Map, reflect.Slice, reflect.String:
+			if v.Len() == 0 {
+				return strings.Join(parts, ": ")
+			}
+		}
+		parts = append(parts, fmt.Sprint(e.Detail))
+	}
+	return strings.Join(parts, ": ")
 }
 func (e *SDKError) Unwrap() error { return e.Kind }
 func serverError(code string, detail any) *SDKError {
@@ -129,5 +153,5 @@ func messageCode(e *SDKError) MessageErrorCode {
 	if _, ok := wireKinds[e.Code]; ok {
 		return e.Code
 	}
-	return Unknown
+	return CodeUnknown
 }

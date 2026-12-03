@@ -37,7 +37,7 @@ func TestMutualTLSOnManagerAndHTTP(t *testing.T) {
 	}
 	up := websocket.Upgrader{}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(r.TLS.PeerCertificates) != 1 || r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("x-sdk-client") != "go/"+Version {
+		if len(r.TLS.PeerCertificates) != 1 || r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("x-sdk-client") != "go/"+SDKVersion {
 			t.Error("unexpected mTLS credentials")
 		}
 		if r.URL.Path == "/public/v1/sessions" {
@@ -69,7 +69,7 @@ func TestMutualTLSOnManagerAndHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sm.Disconnect()
+	defer sm.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.Certificate())
 	sm.dialer.TLSClientConfig.RootCAs = roots
@@ -127,7 +127,7 @@ func TestFunctionExpiryFallbackAndShutdown(t *testing.T) {
 	})
 	if err := f.sm.OnFunctionCall("fallthrough", func(ctx context.Context, call *IncomingFunctionCall) error {
 		calls.Add(1)
-		if call.Remaining() != nil {
+		if _, ok := call.Remaining(); ok {
 			t.Error("noninteger timeout became a deadline")
 		}
 		entered <- struct{}{}
@@ -153,7 +153,7 @@ func TestFunctionExpiryFallbackAndShutdown(t *testing.T) {
 	p.reply(t, fallback, nil, "")
 	shutdown := make(chan error, 1)
 	if err := f.sm.OnFunctionCall("shutdown", func(ctx context.Context, _ *IncomingFunctionCall) error {
-		f.sm.Disconnect(ctx)
+		f.sm.Shutdown(ctx)
 		shutdown <- ctx.Err()
 		return nil
 	}); err != nil {
@@ -203,7 +203,7 @@ func TestExpiredTokenRejectionRetries(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	sm, err := NewSessionManager(SessionManagerConfig{BaseURL: wsURL(server.URL), TokenProvider: func() (string, error) {
+	sm, err := NewSessionManager(SessionManagerConfig{BaseURL: wsURL(server.URL), TokenProvider: func(context.Context) (string, error) {
 		if attempts.Add(1) == 1 {
 			return "expired", nil
 		}
@@ -212,19 +212,19 @@ func TestExpiredTokenRejectionRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sm.Disconnect()
+	defer sm.Close()
 	sm.SetNextReconnectWindow(0)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	running := make(chan error, 1)
-	go func() { running <- sm.RunForever(ctx) }()
+	go func() { running <- sm.Run(ctx) }()
 	for sm.ID() != "fresh" && ctx.Err() == nil {
 		time.Sleep(time.Millisecond)
 	}
 	if attempts.Load() != 2 || sm.FatalError() != nil {
 		t.Fatal("401 was treated as terminal")
 	}
-	sm.Disconnect()
+	sm.Close()
 	if err = receive(t, running); err != nil {
 		t.Fatal(err)
 	}

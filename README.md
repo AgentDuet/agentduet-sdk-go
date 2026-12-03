@@ -4,17 +4,17 @@ Build agents that meet customers on the phone, WhatsApp, and DDUET. Answer and p
 
 ## Features
 
-- **Voice and messaging:** Handle incoming calls and WhatsApp or DDUET messages through one connector; place outbound calls and send replies from a subscriber session.
+- **Voice and messaging:** Handle incoming calls and WhatsApp or DDUET messages through one connector. Place outbound calls and send replies from a subscriber session.
 - **Real-time audio:** Stream mono PCM in both directions with flow control. Clear queued playback when the caller interrupts.
 - **Bring your own model:** Use raw audio or implement `VoiceModel` and `ModelSession` for `VoiceAgent`. Model provider adapters are supplied by your application; none are bundled with this module.
-- **Live call controls:** Answer, dial, listen, whisper, barge, and disconnect through the call API.
+- **Live call controls:** Answer, dial, monitor with `Spy`, whisper, barge, and disconnect through the call API.
 - **Reliable connections:** Heartbeats, automatic reconnect, and structured SDK errors.
 - **Flexible authentication:** API key and connector UUID, mTLS client certificates, or an application token provider.
 - **Operational tools:** Configure event routing, transfer a call between processes, handle media attachments and recordings, and list sessions.
 
 ## Installation
 
-Requires Go 1.24 or newer. In your own Go module, run:
+Requires Go 1.25 or newer. In your own Go module, run:
 
 ```sh
 go get github.com/AgentDuet/agentduet-golang-sdk@latest
@@ -55,21 +55,20 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer sm.Disconnect()
+	defer sm.Close()
 
 	sm.OnIncomingCall(func(ctx context.Context, n agentduet.IncomingCallNotification) error {
-		if n.Network() != agentduet.TELCO {
+		if n.Network() != agentduet.NetworkTelco {
 			return nil
 		}
 		if err := echoCall(ctx, sm, n); err != nil && ctx.Err() == nil && !errors.Is(err, agentduet.ErrCallClosed) {
-			log.Printf("call %s: %v", n.CallID, err)
 			return err
 		}
 		return nil
 	})
 
 	log.Print("Waiting for calls")
-	if err := sm.RunForever(ctx); err != nil && ctx.Err() == nil {
+	if err := sm.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Print(err)
 	}
 }
@@ -79,7 +78,7 @@ func echoCall(ctx context.Context, sm *agentduet.SessionManager, n agentduet.Inc
 	if id == "" {
 		id = agentduet.NewSessionID()
 	}
-	session, err := sm.OpenSession(ctx, id, n.SubscriberID)
+	session, err := sm.OpenSession(ctx, id, n.SubscriberID, nil)
 	if err != nil {
 		return err
 	}
@@ -116,15 +115,19 @@ func echoCall(ctx context.Context, sm *agentduet.SessionManager, n agentduet.Inc
 - **Outbound calls:** Open a session, call `Session.MakeCall` with an address such as `agentduet.Telco("+15551234567")`, then call `Call.Dial`. A successful dial response means the destination answered.
 - **Model integration:** Implement `VoiceModel.Open` and the `ModelSession` methods, then pass the model to `VoiceAgent.Serve` for inbound calls. `VoiceAgent.Dial` handles one outbound call on a dedicated manager; `PlaceCall` schedules one on an active serving manager. The model session emits `AudioOut`, `Interrupted`, `ToolCall`, `TranscriptDelta`, and `Usage` events.
 - **Routing:** Use `SessionManager.SetupTriggerConditions` to select the calls and messages delivered to the connector. A sent configuration replaces the connector's current routing configuration, so include all desired conditions.
-- **Media and recordings:** Use `Session.UploadMedia` and `DownloadMediaAll` for DDUET attachments. Register `OnCallRecording` to process recordings. By default, a successful handler return acknowledges and deletes the recording; pass `false` for manual acknowledgement and call `AckCallRecordings` after durable storage.
+- **Media and recordings:** Use `Session.UploadMedia` and `DownloadMediaAll` for DDUET attachments. Register `OnCallRecording` to process recordings. By default, a successful handler return acknowledges and deletes the recording; use `RecordingOptions{ManualAck: true}` for manual acknowledgement and call `AckCallRecordings` after durable storage.
 
 ## Connections, errors, and security
 
 Configure exactly one authentication mode in `SessionManagerConfig`: API key plus connector UUID, certificate plus key paths for mTLS, or `TokenProvider`. A provider is called before each connection attempt and authenticated HTTP request. Keep tokens and certificates private.
 
-`Connect(ctx)` waits for setup; `Start(ctx)` starts delivery and returns; `RunForever(ctx)` starts delivery and waits for shutdown or a terminal error. Call `Disconnect()` when stopping a manager started with `Start`. Use `FatalError()` to inspect a terminal reconnect failure.
+`Connect(ctx)` waits for setup; `Start(ctx)` starts delivery and returns; `Run(ctx)` starts delivery and waits for shutdown or a terminal error. Call `Close()` when stopping a manager started with `Start`. Use `FatalError()` to inspect a terminal reconnect failure.
 
-Use `errors.Is` for SDK errors and `errors.As` with `*agentduet.SDKError` to inspect a wire code, detail, HTTP status, or retry delay. Server times are Unix milliseconds; local timeouts use `time.Duration`. Use context deadlines to limit waits.
+Use `errors.Is` for SDK errors and `errors.As` with `*agentduet.SDKError` to inspect a wire code, detail, HTTP status, or retry delay. Server timestamps use `time.Time` and durations use `time.Duration`. Use context deadlines to limit waits.
+
+Set `SessionManagerConfig.Logger` to route SDK diagnostics to your own `slog.Logger`. For message delivery telemetry, `msg.done.attrs.error` uses the innermost named Go error type and the full error message. Plain and generically wrapped errors use the prefix `error: `. Function handler diagnostics include only identifying metadata and the error type.
+
+Voice commands return a `CommandResult` with the server response. A refusal also returns an `*SDKError` so applications can inspect the failure with `errors.Is` or `errors.As`.
 
 `Call.ToJSON` and `CallFromJSON` support moving a call to another process. The serialized value includes a voice bearer token: transfer and store it only through confidential channels, and do not log it.
 
@@ -141,3 +144,7 @@ go test ./...
 ```
 
 The tests use local WebSocket and HTTP servers and do not require an AgentDuet account.
+
+## License
+
+This SDK is licensed under [Apache-2.0](LICENSE).
