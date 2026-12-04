@@ -21,6 +21,9 @@ import (
 // MaxMediaUIDs limits the number of attachments in a download batch.
 const MaxMediaUIDs = 100
 
+// Allow small metadata discrepancies without letting one attachment exhaust the batch.
+const mediaSizeSlack int64 = 64 << 10
+
 // MediaUID describes the channel routing used to mint a batch of download credentials.
 // WireData contains the group's routing fields. The SDK adds mediaUids for the wave.
 type MediaUID interface {
@@ -59,7 +62,7 @@ func (a DduetMediaAttachment) WireData(sub string) Object {
 	return Object{"baUid": sub, "sessionUid": a.SessionUID}
 }
 
-// SizeBytes returns the file size in bytes.
+// SizeBytes returns the declared file size in bytes, or zero when unknown.
 func (a DduetMediaAttachment) SizeBytes() int64 { return a.Size }
 
 // Attachments collects downloadable attachments from all message parts.
@@ -99,6 +102,8 @@ type DownloadedMedia struct {
 func (d DownloadedMedia) OK() bool { return d.Error == nil }
 
 // DownloadMediaOptions bounds actual batch bytes and concurrent transfers. Zero selects 64 MiB and four workers.
+// Each attachment with a positive declared size is also limited to that size plus
+// 64 KiB, capped at MaxTotalBytes. A zero (unknown) size uses the batch limit.
 type DownloadMediaOptions struct {
 	MaxTotalBytes int64
 	Concurrency   int
@@ -109,7 +114,8 @@ type mediaGroup struct {
 	indices []int
 }
 
-// DownloadMedia downloads one attachment with a 64 MiB in-memory limit.
+// DownloadMedia downloads one attachment with a 64 MiB in-memory limit and,
+// when its declared size is positive, a declared-size-plus-64-KiB limit.
 func (s *Session) DownloadMedia(ctx context.Context, a MediaUID) ([]byte, error) {
 	batch, err := s.DownloadMediaAll(ctx, []MediaUID{a}, DownloadMediaOptions{Concurrency: 1})
 	if err != nil {
@@ -119,6 +125,8 @@ func (s *Session) DownloadMedia(ctx context.Context, a MediaUID) ([]byte, error)
 }
 
 // DownloadMediaAll downloads in bounded waves, preserving input order and reporting per-item errors.
+// Size limit violations return ErrMediaTooLarge. A failed download discards its
+// partial bytes and releases their budget for other attachments.
 func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUID, o DownloadMediaOptions) ([]DownloadedMedia, error) {
 	if len(attachments) < 1 || len(attachments) > MaxMediaUIDs {
 		return nil, ErrInvalidRequest
@@ -135,6 +143,7 @@ func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUID, 
 	budget := mediaBudget{remaining: o.MaxTotalBytes}
 	remaining := o.MaxTotalBytes
 	out := make([]DownloadedMedia, len(attachments))
+	limits := make([]int64, len(attachments))
 	groups := make(map[string]*mediaGroup)
 	var order []*mediaGroup
 	for i, a := range attachments {
@@ -144,10 +153,19 @@ func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUID, 
 		if err := a.Validate(); err != nil {
 			return nil, err
 		}
-		if a.SizeBytes() < 0 || a.SizeBytes() > remaining {
-			return nil, fmt.Errorf("%w: declared media exceeds batch limit", ErrInvalidRequest)
+		declared := a.SizeBytes()
+		if declared < 0 {
+			return nil, fmt.Errorf("%w: negative declared media size", ErrInvalidRequest)
 		}
-		remaining -= a.SizeBytes()
+		if declared > remaining {
+			return nil, fmt.Errorf("%w: declared media exceeds batch limit", ErrMediaTooLarge)
+		}
+		remaining -= declared
+		limits[i] = o.MaxTotalBytes
+		if declared > 0 {
+			// Bound the addition to avoid overflowing int64 for large custom budgets.
+			limits[i] = declared + min(mediaSizeSlack, o.MaxTotalBytes-declared)
+		}
 		out[i].Attachment = a
 		data := a.WireData(s.subscriberID)
 		key, err := json.Marshal(data)
@@ -188,7 +206,7 @@ func (s *Session) DownloadMediaAll(ctx context.Context, attachments []MediaUID, 
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					out[idx].Data, out[idx].Error = budget.download(ctx, entry)
+					out[idx].Data, out[idx].Error = budget.download(ctx, entry, limits[idx])
 				}()
 			}
 			wg.Wait()
@@ -278,27 +296,32 @@ type mediaBudget struct {
 	remaining int64
 }
 type mediaBuffer struct {
-	buf    bytes.Buffer
-	budget *mediaBudget
+	buf       bytes.Buffer
+	budget    *mediaBudget
+	remaining int64
 }
 
 func (b *mediaBuffer) Write(p []byte) (int, error) {
+	if int64(len(p)) > b.remaining {
+		return 0, fmt.Errorf("%w: downloaded media exceeds attachment limit", ErrMediaTooLarge)
+	}
 	b.budget.mu.Lock()
 	defer b.budget.mu.Unlock()
 	if int64(len(p)) > b.budget.remaining {
-		return 0, fmt.Errorf("%w: downloaded media exceeds batch limit", ErrMediaDownload)
+		return 0, fmt.Errorf("%w: downloaded media exceeds batch limit", ErrMediaTooLarge)
 	}
 	n, err := b.buf.Write(p)
 	b.budget.remaining -= int64(n)
+	b.remaining -= int64(n)
 	return n, err
 }
-func (b *mediaBudget) download(ctx context.Context, entry Object) ([]byte, error) {
+func (b *mediaBudget) download(ctx context.Context, entry Object, limit int64) ([]byte, error) {
 	body, err := openDownload(ctx, str(entry, "downloadUrl"), str(entry, "token"), ErrMediaDownload)
 	if err != nil {
 		return nil, err
 	}
 	defer body.Close()
-	dst := mediaBuffer{budget: b}
+	dst := mediaBuffer{budget: b, remaining: limit}
 	if _, err := io.Copy(&dst, body); err != nil {
 		b.mu.Lock()
 		b.remaining += int64(dst.buf.Len())
