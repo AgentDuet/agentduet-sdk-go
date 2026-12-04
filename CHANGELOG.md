@@ -1,0 +1,15 @@
+# Changelog
+
+## Unreleased
+
+- VoiceAgent sends the remote participant's audio to the model for incoming and agent-dialed calls. `Serve` handles incoming announcements only, matching Python; use `Dial` or `PlaceCall` for explicit outbound calls and `SessionManager.OnOutgoingCall` for subscriber-originated calls.
+- Handler failures include local diagnostics and event IDs. Set `SessionManagerConfig.Logger` to route SDK logs. Function-call diagnostics redact arguments, results, and error messages.
+- Media downloads enforce the configured batch limit on received bytes and a per-attachment limit of declared size plus 64 KiB. Unknown sizes use the batch limit. Size violations return `ErrMediaTooLarge`, including declared totals above the budget; failed downloads release their partial-byte budget. `DownloadRecordingTo` streams long recordings. Recording delivery state is pruned after complete listings.
+- Updated `golang.org/x/net` to v0.62.0 for security fixes, requiring Go 1.26 or later. The client version in request headers is independent of wire protocol 1.1.0b11.
+
+### Migrating from the initial private preview
+
+- Use `SessionManager.Run`, `Close`, and `Shutdown(ctx)` for delivery and shutdown. Use `VoiceAgent.Serve` or `Dial` for model calls.
+- Pass explicit options to call, messaging, recording, and model operations. Ring timeouts use `time.Duration`, with zero selecting the default. Token providers receive a context.
+- Timestamps use `time.Time`, function and recording durations use `time.Duration`, and function and tool arguments use `json.RawMessage`. Call callbacks receive `CallEventData`.
+- Use typed constant names such as `NetworkTelco`, `OriginAgent` and `CallStateLive`. Construct `TriggerConditions` directly and use its `Validate` method to check it.
