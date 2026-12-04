@@ -215,6 +215,98 @@ func TestDownloadMediaOverrunReleasesBatchBudget(t *testing.T) {
 	}
 }
 
+type mediaReadFunc func([]byte) (int, error)
+
+func (f mediaReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+type mediaRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f mediaRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type mediaRefundBody struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (b mediaRefundBody) Close() error { close(b.closed); return nil }
+
+func TestDownloadMediaConcurrentRefund(t *testing.T) {
+	const total = 96 << 10
+	const prefix = 16 << 10
+	f := newFixture(t, nil, SessionManagerConfig{})
+	p := f.connect(t)
+	s := f.session(t, p)
+	ctx, cancel := context.WithCancel(f.ctx)
+	consumed := make(chan struct{}, 2)
+	resumeOversized, resumeValid := make(chan struct{}), make(chan struct{})
+	oversizedClosed, validClosed := make(chan struct{}), make(chan struct{})
+	finished := make(chan struct{})
+	original := transferClient
+	// This test is deliberately nonparallel because it replaces the transfer client.
+	// Control body reads, rather than HTTP writes, to observe bytes already charged
+	// to the budget before releasing the next chunk.
+	transferClient = &http.Client{Transport: mediaRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		size, resume, closed := total, resumeValid, validClosed
+		if r.URL.Path == "/oversized" {
+			size, resume, closed = 64<<10+2, resumeOversized, oversizedClosed
+		}
+		gate := mediaReadFunc(func([]byte) (int, error) {
+			consumed <- struct{}{}
+			select {
+			case <-resume:
+				return 0, io.EOF
+			case <-r.Context().Done():
+				return 0, r.Context().Err()
+			}
+		})
+		body := mediaRefundBody{Reader: io.MultiReader(
+			strings.NewReader(strings.Repeat("a", prefix)),
+			gate,
+			strings.NewReader(strings.Repeat("a", size-prefix)),
+		), closed: closed}
+		return &http.Response{StatusCode: http.StatusOK, Body: body, Header: make(http.Header)}, nil
+	})}
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+		transferClient = original
+	})
+	batch := async(func() ([]DownloadedMedia, error) {
+		defer close(finished)
+		return s.DownloadMediaAll(ctx, []MediaUID{
+			DduetMediaAttachment{MediaUID: "oversized", SessionUID: "s", Size: 1},
+			DduetMediaAttachment{MediaUID: "valid", SessionUID: "s", Size: total},
+		}, DownloadMediaOptions{MaxTotalBytes: total + 1, Concurrency: 2})
+	})
+	var entries []Object
+	for _, id := range []string{"oversized", "valid"} {
+		entries = append(entries, Object{"mediaUid": id, "token": "jwt", "downloadUrl": f.server.URL + "/" + id})
+	}
+	p.reply(t, p.read(t, "dduet.media.urls"), Object{"media": entries}, "")
+	receive(t, consumed)
+	receive(t, consumed)
+	close(resumeOversized)
+	// download closes the failed body after refunding its partial-byte budget.
+	select {
+	case <-oversizedClosed:
+	case <-ctx.Done():
+		t.Fatal("oversized download did not close", ctx.Err())
+	}
+	select {
+	case <-validClosed:
+		t.Fatal("valid download ended before the concurrent refund")
+	default:
+	}
+	close(resumeValid)
+	results := success(t, batch)
+	if !errors.Is(results[0].Error, ErrMediaTooLarge) || results[0].Data != nil {
+		t.Fatalf("expected oversized attachment failure without partial data: %v", results[0].Error)
+	}
+	if results[1].Error != nil || string(results[1].Data) != strings.Repeat("a", total) {
+		t.Fatalf("active download could not use refunded budget: %v (%d bytes)", results[1].Error, len(results[1].Data))
+	}
+}
+
 func TestDownloadMediaSharedBatchLimit(t *testing.T) {
 	for _, concurrency := range []int{1, 2} {
 		t.Run(fmt.Sprint(concurrency), func(t *testing.T) {
