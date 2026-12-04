@@ -155,6 +155,12 @@ func (s *socket) heartbeat(interval, timeout time.Duration) {
 	// Register before starting the reader. Match the ping payload to ignore stale pongs.
 	pongs := make(chan string, 1)
 	s.conn.SetPongHandler(func(p string) error {
+		// Keep only the newest pong. RFC 6455 allows unsolicited pongs, and one sitting in the
+		// slot made the reply to the next ping get dropped, closing a healthy connection.
+		select {
+		case <-pongs:
+		default:
+		}
 		select {
 		case pongs <- p:
 		default:
