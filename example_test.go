@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/AgentDuet/agentduet-golang-sdk"
+	"github.com/AgentDuet/agentduet-sdk-go"
 )
 
 func ExampleSessionManager_OnIncomingCall() {
