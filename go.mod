@@ -1,4 +1,4 @@
-module github.com/AgentDuet/agentduet-golang-sdk
+module github.com/AgentDuet/agentduet-sdk-go
 
 go 1.26.0
 

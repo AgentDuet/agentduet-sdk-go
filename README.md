@@ -17,10 +17,10 @@ Build agents that meet customers on the phone, WhatsApp, and DDUET. Answer and p
 Requires Go 1.26 or newer. In your own Go module, run:
 
 ```sh
-go get github.com/AgentDuet/agentduet-golang-sdk@latest
+go get github.com/AgentDuet/agentduet-sdk-go@latest
 ```
 
-Import path: `github.com/AgentDuet/agentduet-golang-sdk`; package name: `agentduet`. The Go module is versioned independently of the `v1.1.0b11` protocol it currently implements. For reproducible builds, pin a released Go module version in your application's `go.mod`.
+Import path: `github.com/AgentDuet/agentduet-sdk-go`; package name: `agentduet`. The Go module is versioned independently of the `v1.1.0b11` protocol it currently implements. For reproducible builds, pin a released Go module version in your application's `go.mod`.
 
 ## Quick start: answer a call
 
@@ -40,7 +40,7 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/AgentDuet/agentduet-golang-sdk"
+	"github.com/AgentDuet/agentduet-sdk-go"
 )
 
 func main() {
@@ -135,9 +135,9 @@ Voice commands return a `CommandResult` with the server response. A refusal also
 
 ## Documentation and support
 
-- [Go package reference](https://pkg.go.dev/github.com/AgentDuet/agentduet-golang-sdk) (available after the public module is indexed)
+- [Go package reference](https://pkg.go.dev/github.com/AgentDuet/agentduet-sdk-go) (available after the public module is indexed)
 - [AgentDuet documentation](https://docs.agentduet.com/)
-- [Report an issue](https://github.com/AgentDuet/agentduet-golang-sdk/issues)
+- [Report an issue](https://github.com/AgentDuet/agentduet-sdk-go/issues)
 
 To run the local protocol tests:
 
