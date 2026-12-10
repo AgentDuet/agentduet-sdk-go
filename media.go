@@ -252,12 +252,12 @@ func credentialRequest(ctx context.Context, method, endpoint, token string, body
 }
 func transferError(resp *http.Response, kind error) *SDKError {
 	detail, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	e := &SDKError{Kind: kind, StatusCode: resp.StatusCode, Detail: string(detail)}
-	if n, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); err == nil && n >= 0 {
-		d := time.Duration(n) * time.Second
-		e.RetryAfter = &d
+	return &SDKError{
+		Kind:       kind,
+		StatusCode: resp.StatusCode,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		Detail:     string(detail),
 	}
-	return e
 }
 func openDownload(ctx context.Context, endpoint, token string, kind error) (io.ReadCloser, error) {
 	req, err := credentialRequest(ctx, "GET", endpoint, token, nil)

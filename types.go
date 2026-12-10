@@ -1,4 +1,4 @@
-// Package agentduet implements the AgentDuet v1.1.0b11 session, voice and HTTP protocols.
+// Package agentduet implements the AgentDuet v1.2.0b2 session, voice and HTTP protocols.
 package agentduet
 
 import (
@@ -13,7 +13,7 @@ import (
 )
 
 // ProtocolVersion identifies the implemented AgentDuet wire protocol.
-const ProtocolVersion = "1.1.0b11"
+const ProtocolVersion = "1.2.0b2"
 
 // SDKVersion identifies this pre-release Go client in HTTP and WebSocket headers.
 const SDKVersion = "0.1.0-dev"
@@ -110,12 +110,13 @@ const (
 	NetworkTelco    Network = "TELCO"
 	NetworkWhatsApp Network = "WA"
 	NetworkDDUET    Network = "DDUET"
+	NetworkSchedule Network = "SCHEDULE"
 	NetworkUnknown  Network = "UNKNOWN"
 )
 
 func parseNetwork(v string) Network {
 	switch Network(v) {
-	case NetworkTelco, NetworkWhatsApp, NetworkDDUET:
+	case NetworkTelco, NetworkWhatsApp, NetworkDDUET, NetworkSchedule:
 		return Network(v)
 	}
 	return NetworkUnknown

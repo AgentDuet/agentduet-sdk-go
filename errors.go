@@ -37,7 +37,10 @@ const (
 	CodeNotSubscribed          MessageErrorCode = "NOT_SUBSCRIBED"
 	CodeRecordingNotFound      MessageErrorCode = "RECORDING_NOT_FOUND"
 	CodeUnauthorized           MessageErrorCode = "UNAUTHORIZED"
+	CodeFailedAuthLimited      MessageErrorCode = "FAILED_AUTH_LIMITED"
 	CodeOutboundOverflow       MessageErrorCode = "OUTBOUND_OVERFLOW"
+	CodeDTMFQueueFull          MessageErrorCode = "DTMF_QUEUE_FULL"
+	CodeDTMFNotSupported       MessageErrorCode = "DTMF_NOT_SUPPORTED"
 )
 
 // Errors support errors.Is across the SDK hierarchy and errors.As for response details.
@@ -65,6 +68,9 @@ var (
 	ErrRecordingNotFound    = fmt.Errorf("%w: recording not found", ErrAgentDuet)
 	ErrFunctionCallNotFound = fmt.Errorf("%w: function call not found", ErrAgentDuet)
 	ErrTokenProvider        = fmt.Errorf("%w: token provider", ErrAuthentication)
+	ErrHandshakeRejected    = fmt.Errorf("%w: handshake rejected", ErrTransport)
+	ErrAccessRevoked        = fmt.Errorf("%w: access revoked", ErrAuthentication)
+	ErrFailedAuthLimited    = fmt.Errorf("%w: failed auth limited", ErrAuthentication)
 	ErrCallClosed           = fmt.Errorf("%w: call closed", ErrCall)
 	ErrCallState            = fmt.Errorf("%w: call state", ErrCall)
 	ErrCallCommand          = fmt.Errorf("%w: call command", ErrCall)
@@ -101,10 +107,11 @@ var wireKinds = map[MessageErrorCode]error{
 	CodeNotSubscribed:          ErrNotSubscribed,
 	CodeRecordingNotFound:      ErrRecordingNotFound,
 	CodeUnauthorized:           ErrAuthentication,
+	CodeFailedAuthLimited:      ErrFailedAuthLimited,
 	CodeOutboundOverflow:       ErrOutboundOverflow,
 }
 
-// SDKError retains a server code, structured detail and HTTP metadata when available.
+// SDKError retains a server code, structured detail and HTTP or WebSocket metadata when available.
 type SDKError struct {
 	Operation  string
 	Kind       error
@@ -112,6 +119,8 @@ type SDKError struct {
 	Detail     any
 	StatusCode int
 	RetryAfter *time.Duration
+	CloseCode  int
+	Reason     string
 	SessionID  string
 }
 
@@ -123,6 +132,9 @@ func (e *SDKError) Error() string {
 	if e.StatusCode != 0 {
 		parts = append(parts, fmt.Sprintf("HTTP %d", e.StatusCode))
 	}
+	if e.CloseCode != 0 {
+		parts = append(parts, fmt.Sprintf("close %d", e.CloseCode))
+	}
 	if e.Code != "" {
 		parts = append(parts, "["+string(e.Code)+"]")
 	} else if len(parts) == 1 && e.Kind != nil {
@@ -133,10 +145,15 @@ func (e *SDKError) Error() string {
 		switch v.Kind() {
 		case reflect.Map, reflect.Slice, reflect.String:
 			if v.Len() == 0 {
+				if e.Reason != "" {
+					parts = append(parts, e.Reason)
+				}
 				return strings.Join(parts, ": ")
 			}
 		}
 		parts = append(parts, fmt.Sprint(e.Detail))
+	} else if e.Reason != "" {
+		parts = append(parts, e.Reason)
 	}
 	return strings.Join(parts, ": ")
 }

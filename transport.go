@@ -6,10 +6,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +30,9 @@ type SessionManagerConfig struct {
 	TokenProvider                            TokenProvider
 	BaseURL                                  string
 	CallAudio                                CallAudioConfig
+	// RetryRejectedAPIKey keeps retrying HTTP 401 handshake refusals in API-key mode
+	// instead of stopping after 10 consecutive rejections.
+	RetryRejectedAPIKey bool
 }
 
 func (c SessionManagerConfig) normalized() (SessionManagerConfig, error) {
@@ -59,6 +65,9 @@ func (c SessionManagerConfig) normalized() (SessionManagerConfig, error) {
 	}
 	if modes != 1 {
 		return c, fmt.Errorf("%w: configure exactly one authentication mode", ErrAuthentication)
+	}
+	if c.RetryRejectedAPIKey && c.APIKey == "" {
+		return c, fmt.Errorf("%w: RetryRejectedAPIKey applies to API key authentication only", ErrInvalidRequest)
 	}
 	if u.Scheme == "ws" && u.Hostname() != "localhost" && !net.ParseIP(u.Hostname()).IsLoopback() {
 		c.Logger.Warn("AgentDuet credentials will travel over an unencrypted connection")
@@ -104,6 +113,36 @@ func providerToken(ctx context.Context, p TokenProvider) (s string, err error) {
 		return "", ErrTokenProvider
 	}
 	return s, nil
+}
+func parseRetryAfter(raw string) *time.Duration {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > float64(math.MaxInt64/time.Second) {
+		return nil
+	}
+	d := time.Duration(v * float64(time.Second))
+	return &d
+}
+func handshakeError(err error, resp *http.Response) error {
+	if resp == nil {
+		return connectionError(err, nil)
+	}
+	var detail string
+	if resp.Body != nil {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		resp.Body.Close()
+		detail = strings.TrimSpace(string(b))
+	}
+	return &SDKError{
+		Kind:       ErrHandshakeRejected,
+		Operation:  "session manager handshake",
+		StatusCode: resp.StatusCode,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		Detail:     detail,
+	}
 }
 func connectionError(err error, resp *http.Response) error {
 	var cert *tls.CertificateVerificationError

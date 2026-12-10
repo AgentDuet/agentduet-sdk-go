@@ -128,8 +128,8 @@ type MakeCallOptions struct{ Conversation string }
 
 // MakeCall creates an outbound call shell. Dial starts ringing the destination.
 func (s *Session) MakeCall(ctx context.Context, dest Address, options MakeCallOptions) (*Call, error) {
-	if err := dest.validate(); err != nil {
-		return nil, err
+	if err := dest.validate(); err != nil || dest.Network == NetworkSchedule {
+		return nil, fmt.Errorf("%w: invalid call destination", ErrInvalidRequest)
 	}
 	f := Object{"type": "session.create_call", "subscriber": s.subscriberID, "dest": dest}
 	if options.Conversation != "" && optional(options.Conversation) == "" {

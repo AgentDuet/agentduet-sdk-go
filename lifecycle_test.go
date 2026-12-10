@@ -229,3 +229,112 @@ func TestExpiredTokenRejectionRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHandshakeRefusalsBackoffAndRevocation(t *testing.T) {
+	var mode, attempts atomic.Int32 // 0: 401(5th=503), 1: 429+Retry-After, 2: 1008(empty), 3: 1008(reason), 4: 11x401->ok
+	var activeSM atomic.Pointer[SessionManager]
+	up := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/public/v1/sessions" {
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"code":"FAILED_AUTH_LIMITED","message":"slow down"}`)
+			return
+		}
+		if cur := activeSM.Load(); cur != nil {
+			cur.SetNextReconnectWindow(0)
+		}
+		n := attempts.Add(1)
+		switch mode.Load() {
+		case 0:
+			if n == 5 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, "bad key")
+			return
+		case 1:
+			if n == 1 {
+				w.Header().Set("Retry-After", "0.08")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+		case 4:
+			if n <= 11 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var setup Object
+		if c.ReadJSON(&setup) != nil || c.WriteJSON(Object{"type": "setup.done", "smWsId": fmt.Sprintf("c%d", n)}) != nil {
+			return
+		}
+		if m := mode.Load(); m == 2 && n == 1 || m == 3 {
+			reason := ""
+			if m == 3 {
+				reason = "api key revoked"
+			}
+			_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason), time.Now().Add(time.Second))
+			return
+		}
+		for _, _, err = c.ReadMessage(); err == nil; _, _, err = c.ReadMessage() {
+		}
+	}))
+	defer server.Close()
+	if _, err := NewSessionManager(SessionManagerConfig{BaseURL: wsURL(server.URL), TokenProvider: func(context.Context) (string, error) { return "t", nil }, RetryRejectedAPIKey: true}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatal("accepted RetryRejectedAPIKey outside API-key mode", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	runUntil := func(cfg SessionManagerConfig, wantID string) time.Duration {
+		t.Helper()
+		attempts.Store(0)
+		sm, _ := NewSessionManager(cfg)
+		defer sm.Close()
+		activeSM.Store(sm)
+		start := time.Now()
+		go func() { _ = sm.Run(ctx) }()
+		for sm.ID() != wantID && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		if sm.ID() != wantID {
+			t.Fatalf("wanted id %q, got %q", wantID, sm.ID())
+		}
+		return time.Since(start)
+	}
+	sm, _ := NewSessionManager(SessionManagerConfig{BaseURL: wsURL(server.URL), APIKey: "k", ConnectorUUID: "c"})
+	var se *SDKError
+	if _, err := sm.ListSessions(ctx, "", 0, 0); !errors.Is(err, ErrFailedAuthLimited) || !errors.Is(err, ErrAuthentication) || !errors.As(err, &se) || se.RetryAfter == nil || *se.RetryAfter != 7*time.Second {
+		t.Fatal(err)
+	}
+	if err := sm.Connect(ctx); !errors.Is(err, ErrHandshakeRejected) || !errors.Is(err, ErrTransport) || !errors.As(err, &se) || se.StatusCode != 401 {
+		t.Fatal(err)
+	}
+	attempts.Store(0)
+	activeSM.Store(sm)
+	if err := sm.Run(ctx); !errors.Is(err, ErrHandshakeRejected) || !errors.Is(sm.FatalError(), ErrHandshakeRejected) || attempts.Load() != 11 {
+		t.Fatalf("err=%v fatal=%v attempts=%d", err, sm.FatalError(), attempts.Load())
+	}
+	mode.Store(4)
+	runUntil(SessionManagerConfig{BaseURL: wsURL(server.URL), APIKey: "k", ConnectorUUID: "c", RetryRejectedAPIKey: true}, "c12")
+	mode.Store(1)
+	if elapsed := runUntil(SessionManagerConfig{BaseURL: wsURL(server.URL), APIKey: "k", ConnectorUUID: "c"}, "c2"); elapsed < 70*time.Millisecond {
+		t.Fatalf("Retry-After not honored: %v", elapsed)
+	}
+	mode.Store(2)
+	runUntil(SessionManagerConfig{BaseURL: wsURL(server.URL), APIKey: "k", ConnectorUUID: "c"}, "c2")
+	mode.Store(3)
+	attempts.Store(0)
+	smRevoked, _ := NewSessionManager(SessionManagerConfig{BaseURL: wsURL(server.URL), TokenProvider: func(context.Context) (string, error) { return "t", nil }})
+	defer smRevoked.Close()
+	activeSM.Store(smRevoked)
+	if err := smRevoked.Run(ctx); !errors.Is(err, ErrAccessRevoked) || !errors.Is(err, ErrAuthentication) || !errors.As(err, &se) || se.CloseCode != 1008 || se.Reason != "api key revoked" || !errors.Is(smRevoked.FatalError(), ErrAccessRevoked) {
+		t.Fatalf("revocation: %v (fatal=%v)", err, smRevoked.FatalError())
+	}
+}
