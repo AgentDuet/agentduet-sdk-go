@@ -34,10 +34,11 @@ type deliveryState struct {
 	gate      []push
 }
 type push struct {
-	f  Object
-	at time.Time
-	l  *smLink
-	r  *managerRun
+	f       Object
+	at      time.Time
+	l       *smLink
+	r       *managerRun
+	frameNo uint64
 }
 
 // OnIncomingMessage registers a message handler. Handlers for each message run in registration order.
@@ -104,7 +105,9 @@ func (e push) report(name string, attrs Object) {
 	if len(attrs) > 0 {
 		f["attrs"] = attrs
 	}
-	l := e.l
+	e.l.sendSoon(f)
+}
+func (l *smLink) sendSoon(f Object) {
 	l.eventsMu.Lock()
 	l.events = append(l.events, f)
 	if !l.reporting {
@@ -140,8 +143,8 @@ func (e push) drop(reason string) {
 		e.report("msg.done", Object{"outcome": "dropped", "reason": reason})
 	}
 }
-func (sm *SessionManager) receiveEvent(r *managerRun, l *smLink, f Object) {
-	e := push{f, time.Now(), l, r}
+func (sm *SessionManager) receiveEvent(r *managerRun, l *smLink, f Object, frameNo uint64) {
+	e := push{f, time.Now(), l, r, frameNo}
 	if str(f, "type") == "msg.in" {
 		e.report("msg.received", nil)
 	}
@@ -173,6 +176,7 @@ func (sm *SessionManager) startDelivery(r *managerRun) {
 	}
 	sm.delivery.gate = nil
 	sm.scheduleRecordingsLocked()
+	sm.scheduleDeclareLocked(r, sm.link, false)
 	sm.mu.Unlock()
 	go func() {
 		t := time.NewTicker(10 * time.Minute)
@@ -261,6 +265,10 @@ func (sm *SessionManager) dispatch(e push) {
 		}
 		r.active[fn.ID] = fn
 		go sm.handleFunction(r, fn, sm.delivery.functions[fn.Name])
+	case "schedule.fire":
+		sm.dispatchScheduleFireLocked(e)
+	case "schedule.notice":
+		sm.dispatchScheduleNoticeLocked(e)
 	}
 }
 

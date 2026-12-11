@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func TestVoiceCreditsInterruptAndTermination(t *testing.T) {
 	}
 	answer := async(func() (CommandResult, error) { return c.Answer(f.ctx) })
 	p := receive(t, f.voices)
-	if p.header.Get("Authorization") != "Bearer voice-token" || p.header.Get("x-sdk-version") != SDKVersion || p.header.Get("x-api-key") != "" {
+	if p.header.Get("Authorization") != "Bearer voice-token" || p.header.Get("x-sdk-version") != ProtocolVersion || p.header.Get("x-api-key") != "" {
 		t.Fatal(p.header)
 	}
 	d := p.command(t, "call.answer")
@@ -300,5 +301,60 @@ func TestVoiceAgentServeIgnoresOutgoingAnnouncements(t *testing.T) {
 	cancel()
 	if err := receive(t, finished); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestCallSendDTMFAndVoiceOpenCause(t *testing.T) {
+	records := make(logRecords, 8)
+	f := newFixture(t, nil, SessionManagerConfig{})
+	c := f.testCall(t, OriginParticipant, CallAudioConfig{})
+	c.logger = slog.New(slog.NewJSONHandler(records, nil))
+	for _, bad := range []string{"", "987654E", strings.Repeat("1", 33), "12\n", "1,2", "１"} {
+		if _, err := c.SendDTMF(f.ctx, bad); !errors.Is(err, ErrInvalidRequest) || (bad != "" && strings.Contains(err.Error(), bad)) {
+			t.Fatalf("bad digits %q: %v", bad, err)
+		}
+	}
+	select {
+	case <-f.voices:
+		t.Fatal("opened voice socket on invalid digits")
+	default:
+	}
+	ans := async(func() (CommandResult, error) { return c.Answer(f.ctx) })
+	p := receive(t, f.voices)
+	p.commandResponse(t, p.command(t, "call.answer"), "")
+	success(t, ans)
+	pin := "0123456789*#ABCDabcd"
+	dtmf := async(func() (CommandResult, error) { return c.SendDTMF(f.ctx, pin) })
+	if d := p.command(t, "call.send_dtmf"); object(d["data"])["digits"] != pin || integer(d["timeout_ms"]) != 10000 {
+		t.Fatal(d)
+	} else {
+		p.commandResponse(t, d, "")
+	}
+	if !success(t, dtmf).Success {
+		t.Fatal("dtmf failed")
+	}
+	for _, code := range []MessageErrorCode{CodeDTMFQueueFull, CodeDTMFNotSupported} {
+		req := async(func() (CommandResult, error) { return c.SendDTMF(f.ctx, "1234") })
+		p.commandResponse(t, p.command(t, "call.send_dtmf"), string(code))
+		var se *SDKError
+		if r := receive(t, req); r.v.Success || !errors.Is(r.err, ErrCallCommand) || !errors.As(r.err, &se) || se.Code != code || strings.Contains(r.err.Error(), "1234") {
+			t.Fatalf("dtmf refusal %s: %v", code, r)
+		}
+	}
+	if len(records) != 0 {
+		t.Fatalf("unexpected logs during DTMF: %d", len(records))
+	}
+	// Undialed agent-originated call rejects SendDTMF with ErrCallState; terminated call returns ErrCallClosed.
+	agentCall := f.testCall(t, OriginAgent, CallAudioConfig{})
+	if _, err := agentCall.SendDTMF(f.ctx, "1#"); !errors.Is(err, ErrCallState) {
+		t.Fatalf("undialed agent call DTMF: %v", err)
+	}
+	c.terminate(Object{"reason": "done"})
+	if _, err := c.SendDTMF(f.ctx, "1#"); !errors.Is(err, ErrCallClosed) {
+		t.Fatalf("terminated call DTMF: %v", err)
+	}
+	badCall, _ := newCall(callBlob{"id", OriginParticipant, Telco("r"), "ba", "c", "d", "ws://127.0.0.1:1/voice", "tok", CallAudioConfig{}, ""}, slog.Default())
+	if _, err := badCall.Answer(f.ctx); !errors.Is(err, ErrCall) || !errors.Is(err, ErrTransport) || !strings.Contains(err.Error(), "OpError") {
+		t.Fatalf("voice open error: %v", err)
 	}
 }

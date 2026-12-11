@@ -12,9 +12,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
+)
+
+const (
+	maxAPIKeyRejections = 10
+	maxMinDelay         = 300 * time.Second
 )
 
 type smLink struct {
@@ -25,9 +31,13 @@ type smLink struct {
 	events    []Object
 	reporting bool
 	pending   map[string]chan Object
+	frameNos  map[string]uint64
 }
 
 func (l *smLink) request(ctx context.Context, f Object, timeout time.Duration) (Object, error) {
+	return l.requestWithFrame(ctx, f, timeout, nil)
+}
+func (l *smLink) requestWithFrame(ctx context.Context, f Object, timeout time.Duration, frameOut *uint64) (Object, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	id := NewSessionID()
@@ -40,8 +50,11 @@ func (l *smLink) request(ctx context.Context, f Object, timeout time.Duration) (
 	l.mu.Lock()
 	l.pending[id] = ch
 	l.mu.Unlock()
-	defer func() { l.mu.Lock(); delete(l.pending, id); l.mu.Unlock() }()
+	defer func() { l.mu.Lock(); delete(l.pending, id); delete(l.frameNos, id); l.mu.Unlock() }()
 	if err = l.write(ctx, websocket.TextMessage, b); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %w", ErrRequestTimeout, err)
+		}
 		return nil, err
 	}
 	// A server can send a response immediately before closing the socket.
@@ -60,6 +73,11 @@ func (l *smLink) request(ctx context.Context, f Object, timeout time.Duration) (
 		}
 		return nil, ctx.Err()
 	}
+	if frameOut != nil {
+		l.mu.Lock()
+		*frameOut = l.frameNos[id]
+		l.mu.Unlock()
+	}
 	if ok, _ := r["ok"].(bool); !ok {
 		e := serverError(str(r, "errorCode"), r["errorContent"])
 		e.Operation = str(f, "type")
@@ -70,13 +88,14 @@ func (l *smLink) request(ctx context.Context, f Object, timeout time.Duration) (
 }
 
 type managerRun struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
-	ready      chan struct{} // replaced on each link loss, under the manager lock
-	messages   chan messageTask
-	active     map[string]*IncomingFunctionCall
-	errorAtEnd error
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	ready         chan struct{} // replaced on each link loss, under the manager lock
+	messages      chan messageTask
+	active        map[string]*IncomingFunctionCall
+	scheduleTasks map[*scheduleTaskHandle]struct{}
+	errorAtEnd    error
 }
 
 // SessionManager owns connector authentication, reconnection and incoming event delivery.
@@ -92,6 +111,8 @@ type SessionManager struct {
 	nextBackoff *time.Duration
 	delivery    deliveryState
 	recordings  recordingState
+	schedule    scheduleState
+	framesIn    atomic.Uint64
 }
 
 // NewSessionManager validates config and prepares a manager. Connect, Start or Run opens the connection.
@@ -141,7 +162,7 @@ func (sm *SessionManager) openLink(ctx context.Context) (*smLink, error) {
 	}
 	c, resp, err := sm.dialer.DialContext(ctx, sm.config.BaseURL+"/v1/agent/session-manager", h)
 	if err != nil {
-		return nil, connectionError(err, resp)
+		return nil, handshakeError(err, resp)
 	}
 	s := newSocket(c)
 	stop := context.AfterFunc(ctx, s.close)
@@ -166,7 +187,7 @@ func (sm *SessionManager) openLink(ctx context.Context) (*smLink, error) {
 		if str(f, "type") == "setup.done" {
 			c.SetReadDeadline(time.Time{})
 			s.heartbeat(15*time.Second, 5*time.Second)
-			return &smLink{socket: s, id: str(f, "smWsId"), pending: make(map[string]chan Object)}, nil
+			return &smLink{socket: s, id: str(f, "smWsId"), pending: make(map[string]chan Object), frameNos: make(map[string]uint64)}, nil
 		}
 		sm.config.Logger.Debug("ignored frame during setup", "type", str(f, "type"))
 	}
@@ -189,6 +210,7 @@ func (sm *SessionManager) begin(mode initialFailureMode) (*managerRun, bool) {
 	r := &managerRun{
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}),
 		messages: make(chan messageTask, 1000), active: make(map[string]*IncomingFunctionCall),
+		scheduleTasks: make(map[*scheduleTaskHandle]struct{}),
 	}
 	sm.run = r
 	sm.fatal = nil
@@ -203,12 +225,20 @@ func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 		sm.mu.Lock()
 		sm.started = false
 		sm.delivery.gate = nil
+		if sm.schedule.declareCancel != nil {
+			sm.schedule.declareCancel()
+			sm.schedule.declareCancel = nil
+		}
+		sm.schedule.owner = nil
+		sm.schedule.ownerFrame = nil
 
 		close(r.done)
 		sm.retireRunLocked(r)
 		sm.mu.Unlock()
 	}()
 	delay := time.Second
+	apiKeyRejections := 0
+	var minDelay time.Duration
 	for r.ctx.Err() == nil {
 		link, err := sm.openLink(r.ctx)
 		if err != nil {
@@ -217,13 +247,29 @@ func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 			}
 			if errors.Is(err, ErrTokenProvider) || (first && mode == failOnFirstError) {
 				sm.mu.Lock()
-
 				r.errorAtEnd = err
 				if errors.Is(err, ErrTokenProvider) {
 					sm.fatal = err
 				}
 				sm.mu.Unlock()
 				return
+			}
+			var e *SDKError
+			if errors.As(err, &e) && errors.Is(err, ErrHandshakeRejected) {
+				if e.StatusCode == http.StatusUnauthorized && sm.config.APIKey != "" && !sm.config.RetryRejectedAPIKey {
+					apiKeyRejections++
+					if apiKeyRejections >= maxAPIKeyRejections {
+						sm.config.Logger.Error("API key rejected repeatedly; stopping reconnect", "attempts", apiKeyRejections)
+						sm.mu.Lock()
+						r.errorAtEnd = err
+						sm.fatal = err
+						sm.mu.Unlock()
+						return
+					}
+				}
+				if (e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusServiceUnavailable) && e.RetryAfter != nil && *e.RetryAfter > 0 {
+					minDelay = min(*e.RetryAfter, maxMinDelay)
+				}
 			}
 		} else {
 			sm.mu.Lock()
@@ -235,15 +281,29 @@ func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 			sm.link = link
 			close(r.ready)
 			first = false
+			delay = time.Second
+			apiKeyRejections = 0
+			minDelay = 0
 			sm.scheduleRecordingsLocked()
+			sm.scheduleDeclareLocked(r, link, true)
 			sm.mu.Unlock()
-			sm.receive(r, link)
+			revoked := sm.receive(r, link)
 			link.close()
 			sm.mu.Lock()
 			sm.link = nil
 			r.ready = make(chan struct{})
+			if revoked != nil {
+				if r.errorAtEnd == nil {
+					r.errorAtEnd = revoked
+				}
+				if sm.fatal == nil {
+					sm.fatal = revoked
+				}
+				sm.mu.Unlock()
+				sm.config.Logger.Error("access revoked; stopping reconnect", "reason", revoked.Reason)
+				return
+			}
 			sm.mu.Unlock()
-			delay = time.Second
 		}
 		sm.mu.Lock()
 		window := delay
@@ -252,7 +312,9 @@ func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 			sm.nextBackoff = nil
 		}
 		sm.mu.Unlock()
-		timer := time.NewTimer(time.Duration(rand.Float64() * float64(window)))
+		wait := minDelay + time.Duration(rand.Float64()*float64(window))
+		minDelay = 0
+		timer := time.NewTimer(wait)
 		select {
 		case <-r.ctx.Done():
 			timer.Stop()
@@ -262,20 +324,29 @@ func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 		delay = min(2*delay, 8*time.Second)
 	}
 }
-func (sm *SessionManager) receive(r *managerRun, l *smLink) {
+func (sm *SessionManager) receive(r *managerRun, l *smLink) *SDKError {
 	for {
 		op, p, err := l.conn.ReadMessage()
 		if err != nil {
-			return
+			var ce *websocket.CloseError
+			if errors.As(err, &ce) && ce.Code == websocket.ClosePolicyViolation {
+				if reason := strings.TrimSpace(ce.Text); reason != "" {
+					return &SDKError{Kind: ErrAccessRevoked, CloseCode: ce.Code, Reason: reason}
+				}
+			}
+			return nil
 		}
 		var f Object
 		if op != websocket.TextMessage || decode(p, &f) != nil {
 			continue
 		}
+		frameNo := sm.framesIn.Add(1)
 		switch str(f, "type") {
 		case "response":
+			reqID := str(f, "reqId")
 			l.mu.Lock()
-			if ch := l.pending[str(f, "reqId")]; ch != nil {
+			if ch := l.pending[reqID]; ch != nil {
+				l.frameNos[reqID] = frameNo
 				select {
 				case ch <- f:
 				default:
@@ -283,7 +354,29 @@ func (sm *SessionManager) receive(r *managerRun, l *smLink) {
 			}
 			l.mu.Unlock()
 		case "call.notify", "msg.in", "fn.in":
-			sm.receiveEvent(r, l, f)
+			sm.receiveEvent(r, l, f, frameNo)
+		case "schedule.fire":
+			if r.ctx.Err() != nil {
+				continue
+			}
+			fireID, participant := str(f, "id"), str(f, "participant")
+			if fireID == "" || participant == "" {
+				sm.config.Logger.Warn("dropping schedule.fire without id or participant")
+				continue
+			}
+			l.sendSoon(Object{"type": "schedule.ack", "data": Object{"id": fireID}})
+			sm.receiveEvent(r, l, f, frameNo)
+		case "schedule.notice":
+			if str(f, "notice") == "owner" {
+				if _, ok := f["owner"].(bool); !ok || str(f, "subscriber") == "" || str(f, "name") == "" {
+					sm.config.Logger.Warn("dropping invalid schedule owner notice")
+					continue
+				}
+			} else if str(f, "id") == "" {
+				sm.config.Logger.Warn("dropping schedule.notice without id")
+				continue
+			}
+			sm.receiveEvent(r, l, f, frameNo)
 		case "call.recordings.available":
 			sm.triggerRecordings()
 		default:
@@ -362,6 +455,25 @@ func (sm *SessionManager) Run(ctx context.Context) error {
 		return r.errorAtEnd
 	}
 }
+func (sm *SessionManager) failRun(r *managerRun, err error) {
+	sm.mu.Lock()
+	if sm.run != r || r.ctx.Err() != nil {
+		sm.mu.Unlock()
+		return
+	}
+	if r.errorAtEnd == nil {
+		r.errorAtEnd = err
+	}
+	if sm.fatal == nil {
+		sm.fatal = err
+	}
+	r.cancel()
+	l := sm.link
+	sm.mu.Unlock()
+	if l != nil {
+		l.close()
+	}
+}
 func (sm *SessionManager) stop(ctx context.Context, r *managerRun) {
 	sm.mu.Lock()
 	if sm.run != r {
@@ -384,7 +496,7 @@ func (sm *SessionManager) stop(ctx context.Context, r *managerRun) {
 }
 
 func (sm *SessionManager) retireRunLocked(r *managerRun) {
-	if sm.run == r && len(r.active) == 0 {
+	if sm.run == r && len(r.active) == 0 && len(r.scheduleTasks) == 0 {
 		select {
 		case <-r.done:
 			sm.run = nil
@@ -393,12 +505,12 @@ func (sm *SessionManager) retireRunLocked(r *managerRun) {
 	}
 }
 
-// Close stops the manager and waits for active function handlers.
-// From a function handler use Shutdown with the handler context.
+// Close stops the manager and waits for active function and scheduled-task handlers.
+// From a function or scheduled-task handler use Shutdown with the handler context.
 func (sm *SessionManager) Close() error { return sm.Shutdown(context.Background()) }
 
-// Shutdown stops delivery and waits for handlers up to ctx's deadline. Passing the
-// function handler context lets that handler complete its own shutdown work.
+// Shutdown stops delivery and waits for active handlers up to ctx's deadline. Passing a
+// function or scheduled-task handler context lets that handler complete its own shutdown work.
 func (sm *SessionManager) Shutdown(ctx context.Context) error {
 	sm.mu.Lock()
 	r := sm.run
@@ -413,11 +525,23 @@ func (sm *SessionManager) Shutdown(ctx context.Context) error {
 		self.finishAfterShutdown = true
 		close(self.disconnecting)
 	}
+	selfSchedule, _ := ctx.Value(scheduleContextKey{}).(*scheduleTaskHandle)
+	_, insideSchedule := r.scheduleTasks[selfSchedule]
+	if insideSchedule && !selfSchedule.finishAfterShutdown {
+		selfSchedule.finishAfterShutdown = true
+		close(selfSchedule.disconnecting)
+	}
 	r.cancel()
 	handlers := make([]*IncomingFunctionCall, 0, len(r.active))
 	for _, fn := range r.active {
 		if fn != self {
 			handlers = append(handlers, fn)
+		}
+	}
+	schedTasks := make([]*scheduleTaskHandle, 0, len(r.scheduleTasks))
+	for st := range r.scheduleTasks {
+		if st != selfSchedule {
+			schedTasks = append(schedTasks, st)
 		}
 	}
 	sm.mu.Unlock()
@@ -428,13 +552,26 @@ func (sm *SessionManager) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	inHandler := inside || insideSchedule
 	for _, fn := range handlers {
 		var nested <-chan struct{}
-		if inside {
+		if inHandler {
 			nested = fn.disconnecting
 		}
 		select {
 		case <-fn.done:
+		case <-nested:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	for _, st := range schedTasks {
+		var nested <-chan struct{}
+		if inHandler {
+			nested = st.disconnecting
+		}
+		select {
+		case <-st.done:
 		case <-nested:
 		case <-ctx.Done():
 			return ctx.Err()
@@ -509,6 +646,9 @@ func (sm *SessionManager) ListSessions(ctx context.Context, subscriberID string,
 		e := serverError(str(body, "code"), str(body, "message"))
 		e.Operation = "list sessions"
 		e.StatusCode = resp.StatusCode
+		if e.Code == CodeFailedAuthLimited {
+			e.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		}
 		return nil, e
 	}
 	if err != nil {

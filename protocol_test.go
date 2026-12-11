@@ -193,7 +193,7 @@ func TestSessionMessagingAndConversation(t *testing.T) {
 	f := newFixture(t, nil, SessionManagerConfig{})
 	p := f.connect(t)
 	s := f.session(t, p)
-	if p.header.Get("x-api-key") != "key" || p.header.Get("x-connector-uuid") != "connector" || p.header.Get("x-sdk-client") != "go/"+SDKVersion || p.header.Get("x-sdk-version") != SDKVersion {
+	if p.header.Get("x-api-key") != "key" || p.header.Get("x-connector-uuid") != "connector" || p.header.Get("x-sdk-client") != "go/"+ProtocolVersion || p.header.Get("x-sdk-version") != ProtocolVersion {
 		t.Fatal(p.header)
 	}
 	ch := async(func() (SendMessageResult, error) {
@@ -380,7 +380,7 @@ func TestTokenRefreshAndLoss(t *testing.T) {
 	var n atomic.Int32
 	signedOut := errors.New("signed out")
 	extra := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("subscriber") != "ba" || r.Header.Get("Authorization") != "Bearer t2" || r.Header.Get("x-sdk-version") != SDKVersion {
+		if r.URL.Query().Get("subscriber") != "ba" || r.Header.Get("Authorization") != "Bearer t2" || r.Header.Get("x-sdk-version") != ProtocolVersion {
 			t.Error("incorrect REST request")
 		}
 		fmt.Fprint(w, `{"items":[{"sessionId":"sid","subscriber":"ba","participants":[{"network":"FUTURE","value":"x"}]}]}`)

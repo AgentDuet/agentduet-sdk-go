@@ -218,9 +218,12 @@ func (c *Call) open(ctx context.Context, command string) error {
 	h.Set("Authorization", "Bearer "+c.blob.Token)
 	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, c.blob.URL, h)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
 		c.terminate(Object{"reason": "transport_closed"})
 		close(c.opened)
-		return connectionError(err, resp)
+		return fmt.Errorf("%w: failed to open voice session (%T): %w", ErrCall, err, connectionError(err, resp))
 	}
 	v := newSocket(conn)
 	conn.SetReadLimit(32 << 20)
@@ -436,6 +439,28 @@ func (c *Call) Barge(ctx context.Context) (CommandResult, error) {
 // Spy lets the agent monitor the call.
 func (c *Call) Spy(ctx context.Context) (CommandResult, error) {
 	return c.command(ctx, "agent.spy", nil, 10*time.Second)
+}
+
+func validDTMFDigits(digits string) bool {
+	if len(digits) == 0 || len(digits) > 32 {
+		return false
+	}
+	for i := range len(digits) {
+		if b := digits[i]; !((b >= '0' && b <= '9') || b == '*' || b == '#' || (b >= 'A' && b <= 'D') || (b >= 'a' && b <= 'd')) {
+			return false
+		}
+	}
+	return true
+}
+
+// SendDTMF queues keypad digits on an answered TELCO call over SIP.
+// Digits must be 1 to 32 ASCII characters from 0-9, *, #, and A-D (either case).
+// Digits are never logged or included in error messages.
+func (c *Call) SendDTMF(ctx context.Context, digits string) (CommandResult, error) {
+	if !validDTMFDigits(digits) {
+		return CommandResult{}, fmt.Errorf("%w: digits must be 1 to 32 characters from 0-9, *, #, A-D", ErrInvalidRequest)
+	}
+	return c.command(ctx, "call.send_dtmf", Object{"digits": digits}, 10*time.Second)
 }
 
 // Close sends call.close and waits for its protocol result. It is safe to call after termination.
