@@ -3,6 +3,7 @@ package agentduet
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -156,7 +157,7 @@ func TestScheduleReconnectOwnerOrderTimeoutAndShutdown(t *testing.T) {
 	f.sm.SetNextReconnectWindow(0)
 	initDelay := 10 * time.Second
 	negDelay := -time.Second
-	var fireCalls int
+	var fireCalls atomic.Int32
 	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	defer func() {
 		select {
@@ -166,7 +167,7 @@ func TestScheduleReconnectOwnerOrderTimeoutAndShutdown(t *testing.T) {
 		}
 	}()
 	if err := f.sm.OnTimer("t", "ba", TimerOptions{InitialDelay: &initDelay}, func(ctx context.Context, fire ScheduleFire) (*time.Duration, error) {
-		fireCalls++
+		fireCalls.Add(1)
 		switch fire.Seq {
 		case 1:
 			return nil, nil
@@ -239,6 +240,9 @@ func TestScheduleReconnectOwnerOrderTimeoutAndShutdown(t *testing.T) {
 	close(release)
 	if err := receive(t, done); err != nil {
 		t.Fatal(err)
+	}
+	if fireCalls.Load() != 4 {
+		t.Fatalf("expected 4 timer fire calls, got %d", fireCalls.Load())
 	}
 }
 

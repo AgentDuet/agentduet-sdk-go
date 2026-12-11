@@ -424,7 +424,7 @@ func (sm *SessionManager) dispatchScheduleFireLocked(e push) {
 			return
 		}
 		var delay *time.Duration
-		if err := runHandler(sm.config.Logger, "timer task", "fireId", fire.ID, func() error { var err error; delay, err = task.timerHandler(ctx, fire); return err }); err != nil || delay == nil || ctx.Err() != nil {
+		if err := runHandler(sm.config.Logger, "timer task", "fireId", fire.ID, func() error { var err error; delay, err = task.timerHandler(ctx, fire); return err }); err != nil || delay == nil || ctx.Err() != nil || e.r.ctx.Err() != nil {
 			return
 		}
 		if *delay < 0 || *delay > maxScheduleDelay {

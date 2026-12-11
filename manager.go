@@ -505,12 +505,12 @@ func (sm *SessionManager) retireRunLocked(r *managerRun) {
 	}
 }
 
-// Close stops the manager and waits for active function handlers.
-// From a function handler use Shutdown with the handler context.
+// Close stops the manager and waits for active function and scheduled-task handlers.
+// From a function or scheduled-task handler use Shutdown with the handler context.
 func (sm *SessionManager) Close() error { return sm.Shutdown(context.Background()) }
 
-// Shutdown stops delivery and waits for handlers up to ctx's deadline. Passing the
-// function handler context lets that handler complete its own shutdown work.
+// Shutdown stops delivery and waits for active handlers up to ctx's deadline. Passing a
+// function or scheduled-task handler context lets that handler complete its own shutdown work.
 func (sm *SessionManager) Shutdown(ctx context.Context) error {
 	sm.mu.Lock()
 	r := sm.run
@@ -552,9 +552,10 @@ func (sm *SessionManager) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	inHandler := inside || insideSchedule
 	for _, fn := range handlers {
 		var nested <-chan struct{}
-		if inside {
+		if inHandler {
 			nested = fn.disconnecting
 		}
 		select {
@@ -566,7 +567,7 @@ func (sm *SessionManager) Shutdown(ctx context.Context) error {
 	}
 	for _, st := range schedTasks {
 		var nested <-chan struct{}
-		if insideSchedule {
+		if inHandler {
 			nested = st.disconnecting
 		}
 		select {
