@@ -35,6 +35,7 @@ type ScheduleFire struct {
 }
 
 // ScheduleNotice describes a task-level notice such as a missed fire.
+// ScheduledAt is zero when absent on the wire (for example, reason "no_declarer").
 type ScheduleNotice struct {
 	ID, Notice, TaskID, Kind, SubscriberID, Name, FireID, Reason string
 	Seq                                                          int64
@@ -42,6 +43,7 @@ type ScheduleNotice struct {
 }
 
 // ScheduleSetResult reports the server's response to Scheduler.Set.
+// NextFireAt is zero when absent on the wire.
 type ScheduleSetResult struct {
 	TaskID     string
 	NextFireAt time.Time
@@ -75,6 +77,11 @@ type (
 	ScheduleNoticeHandler func(context.Context, ScheduleNotice) error
 )
 
+type scheduleContextKey struct{}
+type scheduleTaskHandle struct {
+	done, disconnecting chan struct{}
+	finishAfterShutdown bool // guarded by manager.mu
+}
 type scheduleKey struct{ sub, name string }
 type scheduledTask struct {
 	entry        Object
@@ -88,8 +95,10 @@ type scheduleState struct {
 	order         []scheduleKey
 	notices       []ScheduleNoticeHandler
 	seen          map[string]struct{}
-	seenOrder     []string
+	seenRing      [maxSeenScheduleIDs]string
+	seenIdx       int
 	owner         map[scheduleKey]bool
+	ownerFrame    map[scheduleKey]uint64
 	roleFrame     uint64
 	declareCancel context.CancelFunc
 }
@@ -258,6 +267,7 @@ func scheduleTime(v any) time.Time {
 func (sm *SessionManager) scheduleDeclareLocked(r *managerRun, l *smLink, resetOwner bool) {
 	if resetOwner {
 		sm.schedule.owner = nil
+		sm.schedule.ownerFrame = nil
 		sm.schedule.roleFrame = sm.framesIn.Load()
 	}
 	if sm.schedule.declareCancel != nil {
@@ -281,21 +291,34 @@ func (sm *SessionManager) runDeclare(ctx context.Context, r *managerRun, l *smLi
 		content, err := l.requestWithFrame(ctx, Object{"type": "schedule.declare", "data": Object{"tasks": entries}}, declareTimeout, &frameNo)
 		if err == nil {
 			sm.mu.Lock()
-			if sm.link != l || r.ctx.Err() != nil {
+			if sm.link != l || r.ctx.Err() != nil || frameNo < sm.schedule.roleFrame {
 				sm.mu.Unlock()
 				return
 			}
 			sm.schedule.roleFrame = max(sm.schedule.roleFrame, frameNo)
-			owners := make(map[scheduleKey]bool)
+			if sm.schedule.owner == nil {
+				sm.schedule.owner = make(map[scheduleKey]bool)
+			}
+			if sm.schedule.ownerFrame == nil {
+				sm.schedule.ownerFrame = make(map[scheduleKey]uint64)
+			}
+			newlyOwned := make(map[scheduleKey]bool)
 			for _, t := range objects(content["tasks"]) {
+				k := scheduleKey{str(t, "subscriber"), str(t, "name")}
+				if frameNo < sm.schedule.ownerFrame[k] {
+					continue
+				}
+				sm.schedule.ownerFrame[k] = frameNo
 				if owned, ok := t["owner"].(bool); !ok || owned {
-					owners[scheduleKey{str(t, "subscriber"), str(t, "name")}] = true
+					sm.schedule.owner[k] = true
+					newlyOwned[k] = true
+				} else {
+					delete(sm.schedule.owner, k)
 				}
 			}
-			sm.schedule.owner = owners
 			var keys []scheduleKey
 			for _, k := range sm.schedule.order {
-				if owners[k] && sm.schedule.tasks[k].initialDelay != nil {
+				if newlyOwned[k] && sm.schedule.tasks[k].initialDelay != nil {
 					keys = append(keys, k)
 				}
 			}
@@ -306,7 +329,7 @@ func (sm *SessionManager) runDeclare(ctx context.Context, r *managerRun, l *smLi
 		if ctx.Err() != nil || r.ctx.Err() != nil || errors.Is(err, ErrTransport) {
 			return
 		}
-		if errors.Is(err, ErrRequestTimeout) || errors.Is(err, ErrRemote) {
+		if errors.Is(err, ErrRequestTimeout) || errors.Is(err, ErrRemote) || errors.Is(err, context.DeadlineExceeded) {
 			wait := declareRetryDelays[min(attempt, len(declareRetryDelays)-1)]
 			sm.config.Logger.Warn("schedule.declare failed; retrying", "error", err, "retryIn", wait)
 			if sleepOrCancel(ctx, l.done, wait) != nil {
@@ -314,8 +337,12 @@ func (sm *SessionManager) runDeclare(ctx context.Context, r *managerRun, l *smLi
 			}
 			continue
 		}
-		sm.config.Logger.Error("schedule.declare refused; disconnecting", "error", err)
-		sm.failRun(r, err)
+		var se *SDKError
+		if errors.As(err, &se) {
+			sm.config.Logger.Error("schedule.declare refused; disconnecting", "error", err)
+			sm.failRun(r, err)
+			return
+		}
 		return
 	}
 }
@@ -342,13 +369,38 @@ func (sm *SessionManager) firstSeenScheduleIDLocked(id string) bool {
 	if sm.schedule.seen == nil {
 		sm.schedule.seen = make(map[string]struct{})
 	}
-	sm.schedule.seen[id] = struct{}{}
-	sm.schedule.seenOrder = append(sm.schedule.seenOrder, id)
-	if len(sm.schedule.seenOrder) > maxSeenScheduleIDs {
-		delete(sm.schedule.seen, sm.schedule.seenOrder[0])
-		sm.schedule.seenOrder = sm.schedule.seenOrder[1:]
+	if old := sm.schedule.seenRing[sm.schedule.seenIdx]; old != "" {
+		delete(sm.schedule.seen, old)
 	}
+	sm.schedule.seenRing[sm.schedule.seenIdx] = id
+	sm.schedule.seenIdx = (sm.schedule.seenIdx + 1) % maxSeenScheduleIDs
+	sm.schedule.seen[id] = struct{}{}
 	return true
+}
+func (sm *SessionManager) spawnScheduleTaskLocked(r *managerRun, fn func(context.Context)) {
+	st := &scheduleTaskHandle{done: make(chan struct{}), disconnecting: make(chan struct{})}
+	r.scheduleTasks[st] = struct{}{}
+	hctx, cancel := context.WithCancel(context.WithValue(context.WithoutCancel(r.ctx), scheduleContextKey{}, st))
+	stop := context.AfterFunc(r.ctx, func() {
+		sm.mu.Lock()
+		keep := st.finishAfterShutdown
+		sm.mu.Unlock()
+		if !keep {
+			cancel()
+		}
+	})
+	go func() {
+		defer func() {
+			stop()
+			cancel()
+			sm.mu.Lock()
+			delete(r.scheduleTasks, st)
+			close(st.done)
+			sm.retireRunLocked(r)
+			sm.mu.Unlock()
+		}()
+		fn(hctx)
+	}()
 }
 func (sm *SessionManager) dispatchScheduleFireLocked(e push) {
 	f, id := e.f, str(e.f, "id")
@@ -366,36 +418,40 @@ func (sm *SessionManager) dispatchScheduleFireLocked(e push) {
 		taskID = participant
 	}
 	fire := ScheduleFire{id, taskID, str(f, "kind"), sub, name, optional(str(f, "sessionId")), mediaInt(f["seq"]), scheduleTime(f["scheduledAt"]), scheduleTime(f["firedAt"]), Address{NetworkSchedule, participant}}
-	go func() {
+	sm.spawnScheduleTaskLocked(e.r, func(ctx context.Context) {
 		if !task.timer {
-			_ = runHandler(sm.config.Logger, "scheduled task", "fireId", fire.ID, func() error { return task.cronHandler(e.r.ctx, fire) })
+			_ = runHandler(sm.config.Logger, "scheduled task", "fireId", fire.ID, func() error { return task.cronHandler(ctx, fire) })
 			return
 		}
 		var delay *time.Duration
-		if err := runHandler(sm.config.Logger, "timer task", "fireId", fire.ID, func() error { var err error; delay, err = task.timerHandler(e.r.ctx, fire); return err }); err != nil || delay == nil || e.r.ctx.Err() != nil {
+		if err := runHandler(sm.config.Logger, "timer task", "fireId", fire.ID, func() error { var err error; delay, err = task.timerHandler(ctx, fire); return err }); err != nil || delay == nil || ctx.Err() != nil {
 			return
 		}
 		if *delay < 0 || *delay > maxScheduleDelay {
 			sm.config.Logger.Error("timer task returned invalid delay; leaving idle", "name", fire.Name, "fireId", fire.ID)
 			return
 		}
-		if _, err := sm.request(e.r.ctx, Object{"type": "schedule.set", "data": Object{"subscriber": fire.SubscriberID, "name": fire.Name, "delaySeconds": delay.Seconds(), "fromFire": fire.ID}}, requestTimeout); err != nil {
+		if _, err := sm.request(ctx, Object{"type": "schedule.set", "data": Object{"subscriber": fire.SubscriberID, "name": fire.Name, "delaySeconds": delay.Seconds(), "fromFire": fire.ID}}, requestTimeout); err != nil {
 			if se := new(*SDKError); errors.As(err, se) && (*se).Code == CodeInvalidRequest && str(object((*se).Detail), "reason") == "stale_fire" {
 				sm.config.Logger.Info("timer task re-arm was stale_fire; a newer run re-arms", "name", fire.Name, "fireId", fire.ID)
 				return
 			}
 			sm.config.Logger.Error("timer task re-arm failed; leaving idle", "name", fire.Name, "fireId", fire.ID, "error", err)
 		}
-	}()
+	})
 }
 func (sm *SessionManager) dispatchScheduleNoticeLocked(e push) {
 	f, kind := e.f, str(e.f, "notice")
 	if kind == "owner" {
 		key := scheduleKey{str(f, "subscriber"), str(f, "name")}
 		task, ok := sm.schedule.tasks[key]
-		if e.frameNo < sm.schedule.roleFrame || !ok {
+		if !ok || e.frameNo < sm.schedule.roleFrame || e.frameNo < sm.schedule.ownerFrame[key] {
 			return
 		}
+		if sm.schedule.ownerFrame == nil {
+			sm.schedule.ownerFrame = make(map[scheduleKey]uint64)
+		}
+		sm.schedule.ownerFrame[key] = e.frameNo
 		owned, _ := f["owner"].(bool)
 		sm.config.Logger.Info("schedule task owner updated", "name", key.name, "subscriber", key.sub, "owner", owned)
 		if !owned {
@@ -407,7 +463,8 @@ func (sm *SessionManager) dispatchScheduleNoticeLocked(e push) {
 		}
 		sm.schedule.owner[key] = true
 		if task.initialDelay != nil && sm.link != nil {
-			go sm.ensureInitialDelays(e.r.ctx, sm.link, []scheduleKey{key})
+			l := sm.link
+			sm.spawnScheduleTaskLocked(e.r, func(ctx context.Context) { sm.ensureInitialDelays(ctx, l, []scheduleKey{key}) })
 		}
 		return
 	}
@@ -421,6 +478,8 @@ func (sm *SessionManager) dispatchScheduleNoticeLocked(e push) {
 		return
 	}
 	for _, h := range handlers {
-		go runHandler(sm.config.Logger, "schedule notice", "noticeId", notice.ID, func() error { return h(e.r.ctx, notice) })
+		sm.spawnScheduleTaskLocked(e.r, func(ctx context.Context) {
+			_ = runHandler(sm.config.Logger, "schedule notice", "noticeId", notice.ID, func() error { return h(ctx, notice) })
+		})
 	}
 }

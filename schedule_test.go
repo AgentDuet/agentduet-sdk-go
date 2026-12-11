@@ -147,3 +147,137 @@ func TestScheduleDeclareRefusalIsFatal(t *testing.T) {
 		t.Fatalf("expected fatal declare refusal, got %v (fatal=%v)", err, f.sm.FatalError())
 	}
 }
+
+func TestScheduleReconnectOwnerOrderTimeoutAndShutdown(t *testing.T) {
+	oldDeclTimeout, oldDeclRetry := declareTimeout, declareRetryDelays
+	declareTimeout, declareRetryDelays = 50*time.Millisecond, []time.Duration{5 * time.Millisecond}
+	t.Cleanup(func() { declareTimeout, declareRetryDelays = oldDeclTimeout, oldDeclRetry })
+	f := newFixture(t, nil, SessionManagerConfig{})
+	f.sm.SetNextReconnectWindow(0)
+	initDelay := 10 * time.Second
+	negDelay := -time.Second
+	var fireCalls int
+	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	if err := f.sm.OnTimer("t", "ba", TimerOptions{InitialDelay: &initDelay}, func(ctx context.Context, fire ScheduleFire) (*time.Duration, error) {
+		fireCalls++
+		switch fire.Seq {
+		case 1:
+			return nil, nil
+		case 2:
+			return nil, errors.New("boom")
+		case 3:
+			return &negDelay, nil
+		case 4:
+			close(entered)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := f.connect(t)
+	if err := f.sm.Start(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// First declare times out (no reply) and retries on the same link.
+	_ = p.read(t, "schedule.declare")
+	decl2 := p.read(t, "schedule.declare")
+	p.reply(t, decl2, Object{"tasks": []Object{{"subscriber": "ba", "name": "t", "taskId": "tid", "owner": false}}}, "")
+	noFrame(t, p)
+	// Returning nil, error, or negative delay leaves timer idle (no schedule.set).
+	for seq := 1; seq <= 3; seq++ {
+		id := "tid:" + string(rune('0'+seq))
+		p.send(t, Object{"type": "schedule.fire", "id": id, "taskId": "tid", "seq": seq, "kind": "timer", "channel": "SCHEDULE", "subscriber": "ba", "participant": "tid", "name": "t"})
+		p.read(t, "schedule.ack")
+	}
+	noFrame(t, p)
+	// Reconnect resets ownership and re-declares; a stale owner notice (frameNo < roleFrame) is ignored,
+	// and a newer owner:true notice arriving right behind a declare response is not clobbered.
+	f.sm.SetNextReconnectWindow(0)
+	p.conn.Close()
+	p2 := receive(t, f.links)
+	redecl := p2.read(t, "schedule.declare")
+	p2.reply(t, redecl, Object{"tasks": []Object{{"subscriber": "ba", "name": "t", "taskId": "tid", "owner": false}}}, "")
+	p2.send(t, Object{"type": "schedule.notice", "notice": "owner", "taskId": "tid", "kind": "timer", "subscriber": "ba", "name": "t", "owner": true})
+	initSet := p2.read(t, "schedule.set")
+	p2.reply(t, initSet, Object{"taskId": "tid", "nextFireAt": 1763100000000, "armed": true, "seq": 3}, "")
+	// Stale owner notice with frameNo < roleFrame must not flip ownership back to false.
+	f.sm.mu.Lock()
+	f.sm.dispatchScheduleNoticeLocked(push{f: Object{"type": "schedule.notice", "notice": "owner", "subscriber": "ba", "name": "t", "owner": false}, frameNo: 1, r: f.sm.run})
+	owned := f.sm.schedule.owner[scheduleKey{"ba", "t"}]
+	f.sm.mu.Unlock()
+	if !owned {
+		t.Fatal("stale owner notice overwrote ownership")
+	}
+	// Shutdown cancels and waits for running scheduled handlers; a fire arriving after r.ctx is canceled is not acked.
+	p2.send(t, Object{"type": "schedule.fire", "id": "tid:4", "taskId": "tid", "seq": 4, "kind": "timer", "channel": "SCHEDULE", "subscriber": "ba", "participant": "tid", "name": "t"})
+	p2.read(t, "schedule.ack")
+	<-entered
+	f.sm.mu.Lock()
+	f.sm.run.cancel()
+	f.sm.mu.Unlock()
+	<-canceled
+	p2.send(t, Object{"type": "schedule.fire", "id": "tid:5", "taskId": "tid", "seq": 5, "kind": "timer", "channel": "SCHEDULE", "subscriber": "ba", "participant": "tid", "name": "t"})
+	noFrame(t, p2)
+	done := make(chan error, 1)
+	go func() { done <- f.sm.Close() }()
+	shortCtx, stop := context.WithTimeout(f.ctx, 10*time.Millisecond)
+	defer stop()
+	if err := f.sm.Shutdown(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown returned before scheduled handler exited: %v", err)
+	}
+	close(release)
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScheduleSeenRingEviction(t *testing.T) {
+	sm, _ := NewSessionManager(SessionManagerConfig{APIKey: "k", ConnectorUUID: "c"})
+	for i := range maxSeenScheduleIDs + 10 {
+		id := NewSessionID()
+		if !sm.firstSeenScheduleIDLocked(id) {
+			t.Fatalf("fresh id %d marked duplicate", i)
+		}
+		if sm.firstSeenScheduleIDLocked(id) {
+			t.Fatalf("repeat id %d not deduplicated", i)
+		}
+	}
+	if len(sm.schedule.seen) != maxSeenScheduleIDs {
+		t.Fatalf("seen map grew past cap: %d", len(sm.schedule.seen))
+	}
+}
+
+func TestScheduleHandlerSelfShutdown(t *testing.T) {
+	f := newFixture(t, nil, SessionManagerConfig{})
+	res := make(chan error, 1)
+	if err := f.sm.OnScheduled("stop", "ba", "@daily", ScheduledOptions{}, func(ctx context.Context, _ ScheduleFire) error {
+		err := f.sm.Shutdown(ctx)
+		if err == nil {
+			err = ctx.Err()
+		}
+		res <- err
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := f.connect(t)
+	if err := f.sm.Start(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	p.reply(t, p.read(t, "schedule.declare"), Object{"tasks": []Object{{"subscriber": "ba", "name": "stop", "taskId": "s", "owner": true}}}, "")
+	p.send(t, Object{"type": "schedule.fire", "id": "s:1", "taskId": "s", "seq": 1, "kind": "cron", "channel": "SCHEDULE", "subscriber": "ba", "participant": "s", "name": "stop"})
+	if err := receive(t, res); err != nil {
+		t.Fatalf("self-shutdown failed or canceled own handler: %v", err)
+	}
+}

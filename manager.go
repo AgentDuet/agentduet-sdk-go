@@ -52,6 +52,9 @@ func (l *smLink) requestWithFrame(ctx context.Context, f Object, timeout time.Du
 	l.mu.Unlock()
 	defer func() { l.mu.Lock(); delete(l.pending, id); delete(l.frameNos, id); l.mu.Unlock() }()
 	if err = l.write(ctx, websocket.TextMessage, b); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %w", ErrRequestTimeout, err)
+		}
 		return nil, err
 	}
 	// A server can send a response immediately before closing the socket.
@@ -85,13 +88,14 @@ func (l *smLink) requestWithFrame(ctx context.Context, f Object, timeout time.Du
 }
 
 type managerRun struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
-	ready      chan struct{} // replaced on each link loss, under the manager lock
-	messages   chan messageTask
-	active     map[string]*IncomingFunctionCall
-	errorAtEnd error
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	ready         chan struct{} // replaced on each link loss, under the manager lock
+	messages      chan messageTask
+	active        map[string]*IncomingFunctionCall
+	scheduleTasks map[*scheduleTaskHandle]struct{}
+	errorAtEnd    error
 }
 
 // SessionManager owns connector authentication, reconnection and incoming event delivery.
@@ -206,6 +210,7 @@ func (sm *SessionManager) begin(mode initialFailureMode) (*managerRun, bool) {
 	r := &managerRun{
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}),
 		messages: make(chan messageTask, 1000), active: make(map[string]*IncomingFunctionCall),
+		scheduleTasks: make(map[*scheduleTaskHandle]struct{}),
 	}
 	sm.run = r
 	sm.fatal = nil
@@ -225,6 +230,7 @@ func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 			sm.schedule.declareCancel = nil
 		}
 		sm.schedule.owner = nil
+		sm.schedule.ownerFrame = nil
 
 		close(r.done)
 		sm.retireRunLocked(r)
@@ -287,8 +293,12 @@ func (sm *SessionManager) supervise(r *managerRun, mode initialFailureMode) {
 			sm.link = nil
 			r.ready = make(chan struct{})
 			if revoked != nil {
-				r.errorAtEnd = revoked
-				sm.fatal = revoked
+				if r.errorAtEnd == nil {
+					r.errorAtEnd = revoked
+				}
+				if sm.fatal == nil {
+					sm.fatal = revoked
+				}
 				sm.mu.Unlock()
 				sm.config.Logger.Error("access revoked; stopping reconnect", "reason", revoked.Reason)
 				return
@@ -346,6 +356,9 @@ func (sm *SessionManager) receive(r *managerRun, l *smLink) *SDKError {
 		case "call.notify", "msg.in", "fn.in":
 			sm.receiveEvent(r, l, f, frameNo)
 		case "schedule.fire":
+			if r.ctx.Err() != nil {
+				continue
+			}
 			fireID, participant := str(f, "id"), str(f, "participant")
 			if fireID == "" || participant == "" {
 				sm.config.Logger.Warn("dropping schedule.fire without id or participant")
@@ -454,8 +467,12 @@ func (sm *SessionManager) failRun(r *managerRun, err error) {
 	if sm.fatal == nil {
 		sm.fatal = err
 	}
+	r.cancel()
+	l := sm.link
 	sm.mu.Unlock()
-	sm.stop(context.Background(), r)
+	if l != nil {
+		l.close()
+	}
 }
 func (sm *SessionManager) stop(ctx context.Context, r *managerRun) {
 	sm.mu.Lock()
@@ -479,7 +496,7 @@ func (sm *SessionManager) stop(ctx context.Context, r *managerRun) {
 }
 
 func (sm *SessionManager) retireRunLocked(r *managerRun) {
-	if sm.run == r && len(r.active) == 0 {
+	if sm.run == r && len(r.active) == 0 && len(r.scheduleTasks) == 0 {
 		select {
 		case <-r.done:
 			sm.run = nil
@@ -508,11 +525,23 @@ func (sm *SessionManager) Shutdown(ctx context.Context) error {
 		self.finishAfterShutdown = true
 		close(self.disconnecting)
 	}
+	selfSchedule, _ := ctx.Value(scheduleContextKey{}).(*scheduleTaskHandle)
+	_, insideSchedule := r.scheduleTasks[selfSchedule]
+	if insideSchedule && !selfSchedule.finishAfterShutdown {
+		selfSchedule.finishAfterShutdown = true
+		close(selfSchedule.disconnecting)
+	}
 	r.cancel()
 	handlers := make([]*IncomingFunctionCall, 0, len(r.active))
 	for _, fn := range r.active {
 		if fn != self {
 			handlers = append(handlers, fn)
+		}
+	}
+	schedTasks := make([]*scheduleTaskHandle, 0, len(r.scheduleTasks))
+	for st := range r.scheduleTasks {
+		if st != selfSchedule {
+			schedTasks = append(schedTasks, st)
 		}
 	}
 	sm.mu.Unlock()
@@ -530,6 +559,18 @@ func (sm *SessionManager) Shutdown(ctx context.Context) error {
 		}
 		select {
 		case <-fn.done:
+		case <-nested:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	for _, st := range schedTasks {
+		var nested <-chan struct{}
+		if insideSchedule {
+			nested = st.disconnecting
+		}
+		select {
+		case <-st.done:
 		case <-nested:
 		case <-ctx.Done():
 			return ctx.Err()

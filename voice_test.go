@@ -344,6 +344,15 @@ func TestCallSendDTMFAndVoiceOpenCause(t *testing.T) {
 	if len(records) != 0 {
 		t.Fatalf("unexpected logs during DTMF: %d", len(records))
 	}
+	// Undialed agent-originated call rejects SendDTMF with ErrCallState; terminated call returns ErrCallClosed.
+	agentCall := f.testCall(t, OriginAgent, CallAudioConfig{})
+	if _, err := agentCall.SendDTMF(f.ctx, "1#"); !errors.Is(err, ErrCallState) {
+		t.Fatalf("undialed agent call DTMF: %v", err)
+	}
+	c.terminate(Object{"reason": "done"})
+	if _, err := c.SendDTMF(f.ctx, "1#"); !errors.Is(err, ErrCallClosed) {
+		t.Fatalf("terminated call DTMF: %v", err)
+	}
 	badCall, _ := newCall(callBlob{"id", OriginParticipant, Telco("r"), "ba", "c", "d", "ws://127.0.0.1:1/voice", "tok", CallAudioConfig{}, ""}, slog.Default())
 	if _, err := badCall.Answer(f.ctx); !errors.Is(err, ErrCall) || !errors.Is(err, ErrTransport) || !strings.Contains(err.Error(), "OpError") {
 		t.Fatalf("voice open error: %v", err)

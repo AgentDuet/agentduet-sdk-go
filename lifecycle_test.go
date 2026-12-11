@@ -338,3 +338,101 @@ func TestHandshakeRefusalsBackoffAndRevocation(t *testing.T) {
 		t.Fatalf("revocation: %v (fatal=%v)", err, smRevoked.FatalError())
 	}
 }
+
+func TestParseRetryAfterAndResetRules(t *testing.T) {
+	for _, tt := range []struct {
+		raw  string
+		want *time.Duration
+	}{
+		{"", nil},
+		{"-1", nil},
+		{"NaN", nil},
+		{"Inf", nil},
+		{"Wed, 21 Oct 2026 07:28:00 GMT", nil},
+		{"0", new(time.Duration(0))},
+		{"1.5", new(1500 * time.Millisecond)},
+	} {
+		got := parseRetryAfter(tt.raw)
+		if (got == nil) != (tt.want == nil) || (got != nil && *got != *tt.want) {
+			t.Fatalf("parseRetryAfter(%q) = %v, want %v", tt.raw, got, tt.want)
+		}
+	}
+	// Completed connect (setup.done) resets the 401 counter; 503 honors Retry-After (one-shot); 500 ignores it.
+	var scenario, attempts atomic.Int32
+	var activeSM atomic.Pointer[SessionManager]
+	var timestamps [4]time.Time
+	up := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cur := activeSM.Load(); cur != nil {
+			cur.SetNextReconnectWindow(0)
+		}
+		n := attempts.Add(1)
+		switch scenario.Load() {
+		case 0: // 5x 401 -> setup.done (then drop) -> 5x 401 -> setup.done (total 10 401s, NOT terminal)
+			if n <= 5 || (n >= 7 && n <= 11) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		case 1: // 503 with Retry-After 0.08s -> 500 with Retry-After 5s (ignored) -> ok
+			if n <= 3 {
+				timestamps[n-1] = time.Now()
+			}
+			if n == 1 {
+				w.Header().Set("Retry-After", "0.08")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if n == 2 {
+				w.Header().Set("Retry-After", "5")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var setup Object
+		if c.ReadJSON(&setup) != nil || c.WriteJSON(Object{"type": "setup.done", "smWsId": fmt.Sprintf("s%d", n)}) != nil {
+			return
+		}
+		if scenario.Load() == 0 && n == 6 {
+			return // drop right after first completed connect
+		}
+		for _, _, err = c.ReadMessage(); err == nil; _, _, err = c.ReadMessage() {
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sm, _ := NewSessionManager(SessionManagerConfig{BaseURL: wsURL(server.URL), APIKey: "k", ConnectorUUID: "c"})
+	defer sm.Close()
+	activeSM.Store(sm)
+	go func() { _ = sm.Run(ctx) }()
+	for sm.ID() != "s12" && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if sm.ID() != "s12" || sm.FatalError() != nil {
+		t.Fatalf("setup.done did not reset 401 count: id=%q fatal=%v", sm.ID(), sm.FatalError())
+	}
+	sm.Close()
+	scenario.Store(1)
+	attempts.Store(0)
+	sm2, _ := NewSessionManager(SessionManagerConfig{BaseURL: wsURL(server.URL), APIKey: "k", ConnectorUUID: "c"})
+	defer sm2.Close()
+	activeSM.Store(sm2)
+	go func() { _ = sm2.Run(ctx) }()
+	for sm2.ID() != "s3" && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if sm2.ID() != "s3" {
+		t.Fatal("did not recover after 503 + 500")
+	}
+	if firstGap := timestamps[1].Sub(timestamps[0]); firstGap < 70*time.Millisecond {
+		t.Fatalf("503 Retry-After not honored: %v", firstGap)
+	}
+	if secondGap := timestamps[2].Sub(timestamps[1]); secondGap > 500*time.Millisecond {
+		t.Fatalf("500 Retry-After should be ignored and 503 Retry-After is one-shot: %v", secondGap)
+	}
+}
