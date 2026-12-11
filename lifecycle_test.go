@@ -37,7 +37,7 @@ func TestMutualTLSOnManagerAndHTTP(t *testing.T) {
 	}
 	up := websocket.Upgrader{}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(r.TLS.PeerCertificates) != 1 || r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("x-sdk-client") != "go/"+SDKVersion {
+		if len(r.TLS.PeerCertificates) != 1 || r.Header.Get("x-api-key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("x-sdk-client") != "go/"+ProtocolVersion {
 			t.Error("unexpected mTLS credentials")
 		}
 		if r.URL.Path == "/public/v1/sessions" {

@@ -12,10 +12,10 @@ import (
 	"time"
 )
 
-// ProtocolVersion identifies the implemented AgentDuet wire protocol.
+// ProtocolVersion identifies the implemented AgentDuet wire protocol sent in x-sdk-client and x-sdk-version headers.
 const ProtocolVersion = "1.2.0b2"
 
-// SDKVersion identifies this pre-release Go client in HTTP and WebSocket headers.
+// SDKVersion identifies this pre-release Go module version.
 const SDKVersion = "0.1.0-dev"
 
 // DefaultBaseURL is the production session-manager WebSocket base URL.

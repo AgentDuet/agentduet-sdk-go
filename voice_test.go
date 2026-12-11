@@ -57,7 +57,7 @@ func TestVoiceCreditsInterruptAndTermination(t *testing.T) {
 	}
 	answer := async(func() (CommandResult, error) { return c.Answer(f.ctx) })
 	p := receive(t, f.voices)
-	if p.header.Get("Authorization") != "Bearer voice-token" || p.header.Get("x-sdk-version") != SDKVersion || p.header.Get("x-api-key") != "" {
+	if p.header.Get("Authorization") != "Bearer voice-token" || p.header.Get("x-sdk-version") != ProtocolVersion || p.header.Get("x-api-key") != "" {
 		t.Fatal(p.header)
 	}
 	d := p.command(t, "call.answer")

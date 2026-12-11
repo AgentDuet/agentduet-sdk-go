@@ -77,8 +77,8 @@ func (c SessionManagerConfig) normalized() (SessionManagerConfig, error) {
 }
 func sdkHeaders() http.Header {
 	h := make(http.Header)
-	h.Set("x-sdk-client", "go/"+SDKVersion)
-	h.Set("x-sdk-version", SDKVersion)
+	h.Set("x-sdk-client", "go/"+ProtocolVersion)
+	h.Set("x-sdk-version", ProtocolVersion)
 	return h
 }
 func (c SessionManagerConfig) headers(ctx context.Context) (http.Header, error) {
