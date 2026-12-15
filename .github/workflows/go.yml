@@ -2,6 +2,7 @@ name: Go SDK
 on:
   push:
   pull_request:
+  merge_group:  # the merge queue's test commits: verify is a required check
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
