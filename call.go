@@ -106,7 +106,9 @@ func (c *Call) Conversation() string { return c.blob.Conversation }
 
 // AudioConfig returns the PCM configuration negotiated for this call.
 func (c *Call) AudioConfig() CallAudioConfig { return c.blob.Audio }
-func (c *Call) String() string               { return fmt.Sprintf("Call(%q, %s)", c.ID(), c.State()) }
+
+// String returns the call ID and current state for display.
+func (c *Call) String() string { return fmt.Sprintf("Call(%q, %s)", c.ID(), c.State()) }
 
 // GoString formats identifying metadata for Go-syntax diagnostics.
 func (c *Call) GoString() string { return c.String() }

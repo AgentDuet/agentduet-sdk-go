@@ -124,6 +124,7 @@ type SDKError struct {
 	SessionID  string
 }
 
+// Error returns a description including available operation, status, and server details.
 func (e *SDKError) Error() string {
 	parts := []string{"agentduet"}
 	if e.Operation != "" {
@@ -157,6 +158,8 @@ func (e *SDKError) Error() string {
 	}
 	return strings.Join(parts, ": ")
 }
+
+// Unwrap returns the error kind so callers can inspect it with errors.Is and errors.As.
 func (e *SDKError) Unwrap() error { return e.Kind }
 func serverError(code string, detail any) *SDKError {
 	c := MessageErrorCode(code)
