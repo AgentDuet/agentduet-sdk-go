@@ -28,7 +28,24 @@ Create an API key and connector UUID at [agentduet.com](https://agentduet.com), 
 
 Incoming events arrive at the connector. Each notification identifies a subscriber and a participant. Open a `Session` for the subscriber, then claim the call with `ProcessCall`. Reuse a session ID to continue an existing conversation or generate a new one with `NewSessionID`.
 
-Save this as `main.go` in your application module, run `go run .`, then call your configured number. The example echoes the caller's audio until the call ends.
+Save the Go example below as `main.go` in your application module (outside the SDK repository). If you are starting a new application, initialize its module and install the SDK first:
+
+```sh
+mkdir agentduet-example
+cd agentduet-example
+go mod init example.com/agentduet-example
+go get github.com/AgentDuet/agentduet-sdk-go@latest
+```
+
+After saving `main.go`, replace the placeholders with your credentials and run these commands from the application directory in a macOS or Linux shell:
+
+```sh
+export AGENTDUET_API_KEY="your-api-key"
+export AGENTDUET_CONNECTOR_UUID="your-connector-uuid"
+go run .
+```
+
+When the application logs `Waiting for calls`, call your configured number. The example echoes the caller's audio until the call ends. Press Ctrl+C to stop the application. Keep real credentials out of committed files and shared terminal output.
 
 ```go
 package main
