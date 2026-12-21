@@ -153,7 +153,7 @@ Voice commands return a `CommandResult` with the server response. A refusal also
 
 ## Documentation and support
 
-- [Go package reference](https://pkg.go.dev/github.com/AgentDuet/agentduet-sdk-go) (available after the public module is indexed)
+- [Go package reference](https://pkg.go.dev/github.com/AgentDuet/agentduet-sdk-go)
 - [AgentDuet documentation](https://docs.agentduet.com/)
 - [Report an issue](https://github.com/AgentDuet/agentduet-sdk-go/issues)
 
