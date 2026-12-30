@@ -4,8 +4,6 @@ Build agents that answer phone and WhatsApp calls, exchange messages, and stream
 
 This README covers **Go SDK v0.1.0**, which implements the **AgentDuet 1.2.0b2 protocol**. The module and protocol have independent versions.
 
-Server timing, retention, and quota figures below follow the [AgentDuet Python 1.2.0b2 documentation](https://pypi.org/project/agentduet/1.2.0b2/). Go-specific API behavior and client limits are described separately. Server features require the corresponding server support noted below.
-
 ## Features
 
 - **Voice and messaging:** Receive and place calls. Send and receive WhatsApp and DDUET messages.
@@ -17,7 +15,7 @@ Server timing, retention, and quota figures below follow the [AgentDuet Python 1
 - **Routing and automation:** Configure notification routing, cron tasks, one-shot timers, and missed-fire handling.
 - **Operational APIs:** Transfer an unopened call between processes, inspect sessions, process attachments, and archive recordings.
 
-The Go module does not bundle AI provider adapters. Provider integration tutorials and use cases in the documentation currently use Python. The Go interfaces below are available for your own adapter implementations.
+Implement `VoiceModel` and `ModelSession` to connect your AI provider. The SDK supplies the interfaces and bridge; your application supplies the adapter.
 
 ## Installation
 
@@ -346,11 +344,11 @@ The Go batch behavior matters:
 - Ordinary transfer errors appear per item. Invalid inputs, credential-mint failures, context cancellation, and a transfer quota error can fail the whole method.
 - `ErrMediaNotFound` identifies an unavailable attachment. `ErrMediaTooLarge` identifies a size violation. Inspect `SDKError.RetryAfter` for a quota retry hint.
 
-The SDK obtains short-lived transfer credentials as each wave starts. Platform API credentials are not forwarded to the media host. `DduetMediaAttachment` exposes `Blurhash` and `ThumbnailMediaUID`; Go v0.1.0 has no Python-style `Thumbnail` convenience property.
+The SDK obtains short-lived transfer credentials as each wave starts. Platform API credentials are not forwarded to the media host. `DduetMediaAttachment` exposes `Blurhash` and `ThumbnailMediaUID` for previews.
 
 #### Previews and transfer limits
 
-`Blurhash` provides a preview without a download. To fetch a thumbnail in Go, construct a sibling attachment from the metadata, preserving its conversation routing and replacing its UID. Unlike Python, Go has no `Thumbnail` property:
+`Blurhash` provides a preview without a download. To fetch a thumbnail in Go, construct a sibling attachment from the metadata, preserving its conversation routing and replacing its UID. Use `ThumbnailMediaUID` as shown below:
 
 ```go
 func thumbnailAttachment(a agentduet.DduetMediaAttachment) (agentduet.MediaUID, bool) {
@@ -364,7 +362,7 @@ func thumbnailAttachment(a agentduet.DduetMediaAttachment) (agentduet.MediaUID, 
 }
 ```
 
-Transfer credentials last at most 60 seconds. Minting happens per wave, so queued work does not consume a token's lifetime before it starts. Each download wave uses one mint frame against the connector's documented 60-per-minute budget. An unreadable or expired media UID returns 404; the reference media retention is seven days. The SDK's byte limits also apply to chunked responses, and failed downloads discard partial bytes.
+Transfer credentials last at most 60 seconds. Minting happens per wave, so queued work does not consume a token's lifetime before it starts. Each download wave uses one mint frame against the connector's documented 60-per-minute budget. An unreadable or expired media UID returns 404; media retention is seven days. The SDK's byte limits also apply to chunked responses, and failed downloads discard partial bytes.
 
 ### Sending DDUET media
 
@@ -399,7 +397,7 @@ func sendImage(ctx context.Context, session *agentduet.Session, participant, con
 
 Set the file's real MIME type. The server enforces upload limits and can return `ErrMediaTooLarge`. On retry, keep the completed upload's UID so the application can retry the message without uploading the same bytes again.
 
-The reference service caps uploads at 5 MB for images, 16 MB for audio/video, and 100 MB for documents. A size refusal is `ErrMediaTooLarge`; the server enforces these limits. Go's download batch budget is a separate client-side limit.
+The service caps uploads at 5 MB for images, 16 MB for audio/video, and 100 MB for documents. A size refusal is `ErrMediaTooLarge`; the server enforces these limits. Go's download batch budget is a separate client-side limit.
 
 ### Answer a function call (DDUET)
 
@@ -511,7 +509,7 @@ Use `agentduet.Telco("+15551234567")`, `agentduet.Whatsapp("+15551234567")`, or 
 
 For DDUET, pass an existing conversation in `MakeCallOptions{Conversation: conversation}`. If omitted, the server can create one; read `call.Conversation()` before sending related messages. An empty conversation on a send creates a separate chat. `ErrNotSubscribed` means the customer cannot currently be called by that BA; do not retry unchanged. The server writes the DDUET call-log entry; the application should not post a duplicate.
 
-Creating and returning a conversation when none was supplied requires the server change identified as `wss-edge#210` in the reference documentation. Older servers may leave `call.Conversation()` empty; check it before sending related messages.
+Creating and returning a conversation when none was supplied requires server support for automatic conversation creation (`wss-edge#210`). Older servers may leave `call.Conversation()` empty; check it before sending related messages.
 
 A DDUET call that needs a new conversation can spend up to 30 seconds creating it; Go's `MakeCall` allows 45 seconds for that request. An application context can shorten that wait. For related messages, use the conversation returned on the call:
 
@@ -632,7 +630,7 @@ The SDK acknowledges a fire on receipt, before your work finishes. It suppresses
 
 #### Timing and recovery details
 
-Scheduling requires server support identified as `wss-edge#241` in the reference documentation. That documentation describes fires within about 50 ms of the scheduled time, never early, or up to 10 seconds late if a server node fails. These figures describe server behavior, not an application latency guarantee. A cron time missed while no connection declares the task is skipped. `Seq` counts emitted fires, not every expected cron time; compare `ScheduledAt` with your expected schedule to detect omissions. At-cap waiting and disconnected owners can delay a fire by up to five minutes. A task with a live slot can reuse it for overlapping runs.
+Scheduling requires server support (`wss-edge#241`). The server targets fires within about 50 ms of the scheduled time, never early, or up to 10 seconds late if a server node fails. These figures describe server behavior, not an application latency guarantee. A cron time missed while no connection declares the task is skipped. `Seq` counts emitted fires, not every expected cron time; compare `ScheduledAt` with your expected schedule to detect omissions. At-cap waiting and disconnected owners can delay a fire by up to five minutes. A task with a live slot can reuse it for overlapping runs.
 
 Cron defaults are UTC and `AtCapSkip`; timer `Set` defaults to `AtCapWait`. A timer not set again is removed after seven days. A returned timer delay is re-armed with `FromFire: fire.ID`, so duplicate delivery cannot independently re-arm the same fire. `InitialDelay` restarts an idle chain when ownership changes without replacing an active one.
 
@@ -808,7 +806,7 @@ These describe the shared participant model, not additional Go integration tutor
 
 Routing controls which notifications reach the connector. It does not prohibit calls the agent places itself. If the connector already has the routing you need, leave it unchanged.
 
-A sent configuration replaces the existing routing configuration. In Go, **boolean fields default to false**. Set `InboundMessage: true` explicitly when you want messages; Python builder defaults do not apply.
+A sent configuration replaces the existing routing configuration. In Go, **boolean fields default to false**. Set `InboundMessage: true` explicitly when you want messages.
 
 ```go
 func configureRouting(ctx context.Context, sm *agentduet.SessionManager) error {
@@ -952,7 +950,7 @@ Use either handler-driven processing or your own polling loop. The save operatio
 
 ## Common Call Flows
 
-Call commands return `(CommandResult, error)`. Unlike Python's truthy result pattern, a refused Go voice command also returns an error. Check the error, and inspect the result code when the refusal needs a specific response.
+Call commands return `(CommandResult, error)`. A refused voice command also returns an error. Check the error, and inspect the result code when the refusal needs a specific response.
 
 ### Answer and respond
 
@@ -1140,9 +1138,9 @@ Also stop producing the superseded response. Clearing the buffer cannot prevent 
 
 ## AI Integration Examples
 
-### VoiceAgent: the same bridge in Go
+### VoiceAgent
 
-`VoiceAgent` manages the call-to-model bridge. The Go SDK provides the interfaces and event types; **your application supplies the model adapter**. There is no Go equivalent of installing Python's `agentduet[adapters]` extra.
+`VoiceAgent` manages the call-to-model bridge. The Go SDK provides the interfaces and event types; **your application supplies the model adapter**.
 
 Given an implementation of `agentduet.VoiceModel`:
 
@@ -1208,14 +1206,6 @@ func modelOptions(
 ```
 
 `ToolHandler` takes `(context.Context, agentduet.ToolCall)` and returns `(any, error)`. Transcript and usage handlers take a context and their corresponding event, with no return value. Validate tool arguments and authorize operations in your application. A missing or failed tool produces an error result for the model.
-
-### Gemini Live
-
-**Availability:** The Python README includes a Gemini Live bridge and a packaged Python adapter. Go v0.1.0 does not include a Gemini adapter or an equivalent verified Go tutorial. The supported Go entry point is the `VoiceModel`/`ModelSession` contract above. An application adapter must bridge PCM, interruption events, tool results, and cancellation. This section records the integration gap; it does not imply that Python adapter code runs in Go.
-
-### Google ADK (Agent Development Kit)
-
-**Availability:** The Python README demonstrates ADK's runner and live request queue. This Go SDK does not ship an ADK integration. Keep that tutorial in Python until a Go implementation has been built and tested. Go applications can supply their own model adapter through the documented interface.
 
 ## API Reference
 
@@ -1388,7 +1378,7 @@ Voice command methods return this result and an error. Refusals return both a fa
 
 ### SendMessageResult
 
-Go v0.1.0 does not expose the Python dduet_convo_id convenience alias on this result. Use DduetSessionUID(). A nil error does not imply Success.
+Use `DduetSessionUID()` to read the returned conversation UID. A nil error does not imply `Success`.
 
 | Member | Description |
 |---|---|
@@ -1400,7 +1390,7 @@ Go v0.1.0 does not expose the Python dduet_convo_id convenience alias on this re
 
 ### SessionInfo
 
-Returned by ListSessions for concurrency observability. Unlike the Python reference, timestamps are converted from epoch milliseconds.
+Returned by `ListSessions` for concurrency observability. Timestamps are exposed as `time.Time` values.
 
 | Member | Description |
 |---|---|
@@ -1417,7 +1407,7 @@ VoiceAgentOptions contains Tools, OnTranscript, OnUsage, and Inbound. Applying i
 | Member | Description |
 |---|---|
 | `NewVoiceAgent(config, options)` | Construct the runner. Nil options configure default inbound routing; explicit options with nil Inbound preserve server routing. |
-| `VoiceAgentFromEnv(sampleRate, options)` | Read API key, connector UUID, and optional base URL from environment. Supply the rate explicitly; zero selects the Go-wide 16000 Hz default, not Python VoiceAgent’s 24000 Hz default. |
+| `VoiceAgentFromEnv(sampleRate, options)` | Read API key, connector UUID, and optional base URL from environment. Supply the rate explicitly; zero selects the 16000 Hz default. |
 | `Serve(ctx, model)` | Serve inbound calls until canceled or failed. Go has no separate blocking Run wrapper. |
 | `Dial(ctx, dest, model, subscriber, timeout)` | Handle one outbound model call using a dedicated manager and wait for completion. |
 | `PlaceCall(ctx, dest, model, subscriber, timeout)` | Schedule an outbound call on an active serving manager; returns before completion. |
@@ -1425,7 +1415,7 @@ VoiceAgentOptions contains Tools, OnTranscript, OnUsage, and Inbound. Applying i
 
 ### The adapter seam: VoiceModel and ModelSession
 
-See AI Integration Examples for the complete interfaces, event-field table, callback signatures, and cancellation requirements. Go has no Python Run/CallOut wrappers or bundled provider adapters.
+See AI Integration Examples for the complete interfaces, event-field table, callback signatures, and cancellation requirements.
 
 | Member | Description |
 |---|---|
@@ -1577,11 +1567,11 @@ func sdkLogger() *slog.Logger {
 }
 ```
 
-Pass the result as `SessionManagerConfig.Logger`. Use `slog.LevelDebug` for more SDK diagnostics. Go uses the configured logger rather than Python’s hierarchical module loggers; use handler filtering or separate application loggers when needed. Log identifiers and error codes where possible. Message-handler errors can be included in delivery telemetry, so keep returned error messages free of customer content and secrets. Function diagnostics redact confidential arguments and results, but your own logging still needs the same care. Never log the bytes returned by `Call.ToJSON()`.
+Pass the result as `SessionManagerConfig.Logger`. Use `slog.LevelDebug` for more SDK diagnostics. Use handler filtering or separate application loggers when needed. Log identifiers and error codes where possible. Message-handler errors can be included in delivery telemetry, so keep returned error messages free of customer content and secrets. Function diagnostics redact confidential arguments and results, but your own logging still needs the same care. Never log the bytes returned by `Call.ToJSON()`.
 
 ## Thread Safety and Concurrency
 
-Go uses goroutines and channels instead of Python's asyncio tasks. Incoming call callbacks, function handlers, and scheduled runs may overlap. Message callbacks are ordered on a single manager connection. Call-event callbacks also run asynchronously.
+The SDK uses goroutines and channels for concurrent work. Incoming call callbacks, function handlers, and scheduled runs may overlap. Message callbacks are ordered on a single manager connection. Call-event callbacks also run asynchronously.
 
 The SDK coordinates its internal connection state. Your application must protect shared maps, model state, caches, and session-ID mappings with synchronization. Give each call an independent model session. Read each audio stream once and explicitly fan out if needed. Propagate contexts to all application I/O and arrange cancellation and joining for goroutines you create.
 
