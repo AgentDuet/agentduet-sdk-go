@@ -2,8 +2,6 @@
 
 Build agents that answer phone and WhatsApp calls, exchange messages, and stream audio to your AI model. Use one subscriber session to carry voice and text through a conversation. Handle DDUET chat, media, and function calls through the same connector.
 
-This README covers **Go SDK v0.1.0**, which implements the **AgentDuet 1.2.0b2 protocol**. The module and protocol have independent versions.
-
 ## Features
 
 - **Voice and messaging:** Receive and place calls. Send and receive WhatsApp and DDUET messages.
